@@ -7,6 +7,24 @@ extends RefCounted
 
 const FELL_THROUGH_WORLD_Y: float = -500.0
 
+# Garden Engine actor conventions (read-only fallbacks; meta names from the game's
+# NpcPuppetMeta / CellTscnWriter). The host can also use the generic editor_id/form_id keys.
+const META_FORM_ID_KEYS: Array[String] = ["form_id", "fo4_form_key", "fo4_resolved_npc_key", "fo4_marker", "fo4_base_form_key"]
+const META_EDITOR_ID_KEYS: Array[String] = ["editor_id", "display_name", "fo4_base_name"]
+# Groups scanned when the host's "npcs" group is empty. The player is excluded.
+const FALLBACK_NPC_GROUPS: Array[String] = ["actors", "creatures"]
+
+
+static func _meta_first(node: Node, keys: Array[String], fallback: String) -> String:
+	for key in keys:
+		if node.has_meta(key):
+			var v: Variant = node.get_meta(key)
+			if v != null:
+				var s: String = str(v).strip_edges()
+				if s != "":
+					return s
+	return fallback
+
 
 static func inspect(npc: Node3D, distance: float) -> Dictionary:
 	var errors: Array[String] = []
@@ -49,28 +67,52 @@ static func inspect(npc: Node3D, distance: float) -> Dictionary:
 	if pos.is_finite():
 		safe_pos = [snappedf(pos.x, 0.01), snappedf(pos.y, 0.01), snappedf(pos.z, 0.01)]
 
+	var alive: Variant = npc.get_meta("fo4_alive", true) if npc.has_meta("fo4_alive") else true
 	return {
-		"editor_id": str(npc.get_meta("editor_id", npc.name)),
-		"form_id": str(npc.get_meta("form_id", "0x00000000")),
+		"editor_id": _meta_first(npc, META_EDITOR_ID_KEYS, str(npc.name)),
+		"form_id": _meta_first(npc, META_FORM_ID_KEYS, "0x00000000"),
 		"distance_m": snappedf(distance, 0.01),
 		"position": safe_pos,
 		"ai_package": str(npc.get_meta("current_ai_package", "UNKNOWN")),
+		"alive": bool(alive),
 		"nav_state": nav_state,
 		"errors": errors,
 	}
 
 
-## Scan the "npcs" group within radius of player_pos and return one info dictionary per actor.
+## Candidate actor set: the host's "npcs" group when populated, otherwise Garden Engine's
+## "actors"/"creatures" groups (excluding the player and cleared corpses).
+static func candidate_nodes(tree: SceneTree) -> Array:
+	var nodes: Array = []
+	if tree == null:
+		return nodes
+	var player: Node = tree.get_first_node_in_group("player")
+	var source: Array = tree.get_nodes_in_group("npcs")
+	if source.is_empty():
+		for group_name in FALLBACK_NPC_GROUPS:
+			for node in tree.get_nodes_in_group(group_name):
+				if not nodes.has(node) and node != player:
+					nodes.append(node)
+		return nodes
+	for node in source:
+		if node != player:
+			nodes.append(node)
+	return nodes
+
+
+## Scan actors within radius of player_pos and return one info dictionary per actor.
+## Horizontal (XZ) distance is used so an actor that fell far below the world is still
+## inside the radius and can raise FELL_THROUGH_WORLD.
 static func scan(tree: SceneTree, player_pos: Vector3, radius: float) -> Array:
 	var results: Array = []
 	if tree == null:
 		return results
-	for node in tree.get_nodes_in_group("npcs"):
+	for node in candidate_nodes(tree):
 		if not (node is Node3D):
 			continue
 		var npc := node as Node3D
-		# Horizontal (XZ) distance: an actor that fell far below the world must still be
-		# inside the radius so FELL_THROUGH_WORLD can be reported.
+		if npc.has_meta("fo4_corpse_cleared") and bool(npc.get_meta("fo4_corpse_cleared")):
+			continue
 		var pos: Vector3 = npc.global_position
 		var dx: float = pos.x - player_pos.x
 		var dz: float = pos.z - player_pos.z

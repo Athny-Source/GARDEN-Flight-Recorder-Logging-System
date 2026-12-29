@@ -42,7 +42,7 @@ Status: implemented and verified with the headless acceptance suite and a window
 | `systems/diagnostics/performance_tracker.gd` | Frame-time accumulator, FPS interval samples, histogram-based 1% low summary. |
 | `systems/diagnostics/latency_probe.gd` | Background TCP-connect latency probe with configurable targets. |
 | `demo/` | Manual demo scene: fake player, healthy actor and two broken actors, F10 support. |
-| `tests/test_diagnostics.gd` | 114-check headless acceptance suite (session start, system info, plugins, dedup, ring, snapshots, performance, latency, timings/cells, streaming/scripts/markers, last-breath/memory alerts, input/audio/asset audit, NPC audit, hitch, freeze, shutdown). |
+| `tests/test_diagnostics.gd` | 117-check headless acceptance suite (session start, system info, plugins, dedup, ring, snapshots, performance, latency, Garden fallbacks, timings/cells, streaming/scripts/markers, last-breath/memory alerts, input/audio/asset audit, NPC audit, hitch, freeze, shutdown). |
 | `tests/screenshot_smoke.gd` | Windowed smoke test: real JPG and PNG files plus paired state JSON, real GPU adapter, performance sample. |
 | `tests/run_tests.sh` | Runs import, headless suite, and the windowed smoke test when a display exists. |
 | `docs/design.md` | Architecture, threading model, data schemas, integration checklist, acceptance matrix, limits. |
@@ -54,9 +54,9 @@ Status: implemented and verified with the headless acceptance suite and a window
 1. Copy `systems/diagnostics/` into the game's `res://systems/diagnostics/`.
 2. Register the autoload: Project Settings -> Globals -> Autoload -> `GardenDiagnostics` = `res://systems/diagnostics/garden_diagnostics.gd`.
 3. Optional: enable `debug/settings/gdscript/always_track_call_stacks = true` (set in this repo's `project.godot`) if you want script stack traces for release-build errors; it adds GDScript call-stack tracking cost to the whole project, so leave it off for performance measurements.
-4. Put the player controller in the `player` group and every spawned Fallout 4 actor in the `npcs` group.
+4. Put the player controller in the `player` group and every spawned Fallout 4 actor in the `npcs` group. Garden Engine compatibility: the player is already in `player`; when `npcs` is empty the actor scan falls back to the game's `actors`/`creatures` groups (player excluded, cleared corpses skipped) and reads Garden's actor metadata (`fo4_form_key`, `fo4_resolved_npc_key`, `display_name`, `fo4_base_name`, `fo4_alive`).
 5. On spawn, set actor metadata: `form_id`, `editor_id`, `current_ai_package`. When the Papyrus VM or AI runner raises on an actor, append the string to `papyrus_errors`.
-6. Optional: set `get_tree().root.set_meta("current_cell", "<cell name>")` so snapshots and telemetry record the cell.
+6. Optional: set `get_tree().root.set_meta("current_cell", "<cell name>")` so snapshots and telemetry record the cell. Without it, the cell is read from the loaded cell node's `fo4_cell_form_key` meta at `WorldspaceStreamer/Cell` (Garden Engine), cached for 0.5 s.
 7. The `diag_snapshot` action (F10) is added to the InputMap automatically if missing.
 
 Logs land in `user://diagnostic_logs/session_YYYY-MM-DD_HH-MM-SS/`.

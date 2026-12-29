@@ -150,6 +150,8 @@ var _audit_running: bool = false
 var _audit_last_result: Dictionary = {}
 var _audio_scan_running: bool = false
 var _last_scene_cache: String = ""
+var _last_cell_cache: String = ""
+var _cell_cache_msec: int = 0
 var _cap_wait_ms: float = 0.0
 var _cap_read_ms: float = 0.0
 var _maint_timer: float = 0.0
@@ -1356,13 +1358,43 @@ func _scene_path() -> String:
 	return _last_scene_cache
 
 
+## Cell context. Prefers the host's "current_cell" root meta; otherwise reads the loaded
+## cell node's form key meta (Garden Engine writes "fo4_cell_form_key" on the cell root,
+## normally WorldspaceStreamer/Cell). Cached for half a second to avoid per-frame scans.
 func _current_cell() -> String:
 	if not is_inside_tree():
+		return _last_cell_cache if _last_cell_cache != "" else "UNKNOWN"
+	var tree := get_tree()
+	if tree == null:
 		return "UNKNOWN"
-	var root := get_tree().root
-	if root != null:
-		return str(root.get_meta("current_cell", "UNKNOWN"))
-	return "UNKNOWN"
+	var root := tree.root
+	if root != null and root.has_meta("current_cell"):
+		var meta_cell: String = str(root.get_meta("current_cell", "")).strip_edges()
+		if meta_cell != "" and meta_cell != "UNKNOWN":
+			return meta_cell
+	var now_ms := Time.get_ticks_msec()
+	if now_ms - _cell_cache_msec >= 500:
+		_cell_cache_msec = now_ms
+		var scene := tree.current_scene
+		if scene != null:
+			var found := ""
+			var direct := scene.get_node_or_null("WorldspaceStreamer/Cell")
+			if direct != null:
+				if direct.has_meta("fo4_cell_form_key"):
+					found = str(direct.get_meta("fo4_cell_form_key")).strip_edges()
+				if found == "":
+					found = str(direct.name)
+			if found == "":
+				var streamer := scene.get_node_or_null("WorldspaceStreamer")
+				if streamer != null:
+					for child in streamer.get_children():
+						if child.has_meta("fo4_cell_form_key"):
+							found = str(child.get_meta("fo4_cell_form_key")).strip_edges()
+							if found != "":
+								break
+			if found != "":
+				_last_cell_cache = found
+	return _last_cell_cache if _last_cell_cache != "" else "UNKNOWN"
 
 
 func _vec3_array(v: Vector3) -> Array:

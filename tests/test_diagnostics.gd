@@ -43,6 +43,7 @@ func _ready() -> void:
 	await _test_snapshot_downscale()
 	await _test_performance_logging()
 	await _test_latency_probe()
+	await _test_garden_fallbacks()
 	await _test_timings_and_cells()
 	await _test_streaming_scripts_markers()
 	await _test_lastbreath_and_alerts()
@@ -343,6 +344,55 @@ func _test_latency_probe() -> void:
 			net_warn = true
 	_check("NET LATENCY_FAILED warn logged for dead target", net_warn)
 	server.stop()
+
+
+func _test_garden_fallbacks() -> void:
+	# Garden Engine meta keys (NpcPuppetMeta) fall back cleanly in the actor inspector.
+	var npc := Node3D.new()
+	var mi := MeshInstance3D.new()
+	mi.mesh = BoxMesh.new()
+	npc.add_child(mi)
+	add_child(npc)
+	npc.set_meta("display_name", "NoraPuppet")
+	npc.set_meta("fo4_base_name", "NoraBase")
+	npc.set_meta("fo4_form_key", "0x000A7D38")
+	npc.set_meta("fo4_alive", true)
+	npc.add_to_group("actors")
+	var info: Dictionary = NpcAuditor.inspect(npc, 2.0)
+	_check("Garden meta fallback maps display_name and fo4_form_key",
+		str(info.get("editor_id", "")) == "NoraPuppet" and str(info.get("form_id", "")) == "0x000A7D38" and bool(info.get("alive", false)),
+		str(info))
+	var found := false
+	for entry in NpcAuditor.scan(get_tree(), npc.global_position, 10.0):
+		if str(entry.get("editor_id", "")) == "NoraPuppet":
+			found = true
+	_check("actors group fallback used when npcs group is empty", found)
+	npc.remove_from_group("actors")
+	npc.queue_free()
+	await _wait(0.15)
+
+	# Cell fallback: WorldspaceStreamer/Cell node meta "fo4_cell_form_key".
+	GardenDiagnostics._cell_cache_msec = 0
+	GardenDiagnostics._last_cell_cache = ""
+	var had_meta := get_tree().root.has_meta("current_cell")
+	if had_meta:
+		get_tree().root.remove_meta("current_cell")
+	var scene_root := get_tree().current_scene
+	var streamer := Node.new()
+	streamer.name = "WorldspaceStreamer"
+	var cell := Node3D.new()
+	cell.name = "Cell"
+	cell.set_meta("fo4_cell_form_key", "0A801E:Fallout4.esm")
+	streamer.add_child(cell)
+	scene_root.add_child(streamer)
+	_check("cell falls back to fo4_cell_form_key on WorldspaceStreamer/Cell",
+		str(GardenDiagnostics._current_cell()) == "0A801E:Fallout4.esm", str(GardenDiagnostics._current_cell()))
+	streamer.queue_free()
+	await _wait(0.15)
+	GardenDiagnostics._cell_cache_msec = 0
+	GardenDiagnostics._last_cell_cache = ""
+	if had_meta:
+		get_tree().root.set_meta("current_cell", "CellB")
 
 
 func _test_timings_and_cells() -> void:
