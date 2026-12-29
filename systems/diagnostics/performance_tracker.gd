@@ -3,7 +3,8 @@ extends RefCounted
 
 ## Accumulates frame times for FPS performance logging.
 ##   - every frame: track() updates the session total (frames, time, worst, hitch counts,
-##     0.5 ms frame-time histogram) and the current sample interval.
+##     0.5 ms frame-time histogram) and the current sample interval (with its own
+##     histogram for a per-interval 1% low).
 ##   - take_interval(): returns one performance.jsonl sample for the elapsed interval and
 ##     resets the interval accumulators.
 ##   - summary(): end-of-session numbers, including a histogram-derived 1% low FPS.
@@ -27,15 +28,19 @@ var _iv_frames: int = 0
 var _iv_ms: float = 0.0
 var _iv_max_ms: float = 0.0
 var _iv_hitches: int = 0
+var _iv_histogram: PackedInt32Array = PackedInt32Array()
 
 
 func _init() -> void:
 	_histogram.resize(BUCKET_COUNT + 1)
 	_histogram.fill(0)
+	_iv_histogram.resize(BUCKET_COUNT + 1)
+	_iv_histogram.fill(0)
 
 
 func track(frame_ms: float) -> void:
 	frame_ms = maxf(0.0, frame_ms)
+	var bucket: int = clampi(int(frame_ms / BUCKET_MS), 0, OVERFLOW_BUCKET)
 
 	_frames += 1
 	_total_ms += frame_ms
@@ -47,7 +52,6 @@ func track(frame_ms: float) -> void:
 		_hitches_250 += 1
 	if frame_ms > 1000.0:
 		_hitches_1000 += 1
-	var bucket: int = clampi(int(frame_ms / BUCKET_MS), 0, OVERFLOW_BUCKET)
 	_histogram[bucket] = _histogram[bucket] + 1
 
 	_iv_frames += 1
@@ -56,6 +60,7 @@ func track(frame_ms: float) -> void:
 		_iv_max_ms = frame_ms
 	if frame_ms > hitch_ms:
 		_iv_hitches += 1
+	_iv_histogram[bucket] = _iv_histogram[bucket] + 1
 
 
 ## Returns one interval sample (or an empty dictionary when no frames were tracked), and
@@ -64,6 +69,7 @@ func take_interval(extra: Dictionary = {}) -> Dictionary:
 	if _iv_frames == 0:
 		return {}
 	var interval_s: float = maxf(_iv_ms / 1000.0, 1e-6)
+	var p99_ms: float = _percentile_ms(_iv_histogram, _iv_frames, _iv_max_ms, 0.99)
 	var sample := {
 		"ts": Time.get_datetime_string_from_system(),
 		"frame": Engine.get_process_frames(),
@@ -71,7 +77,9 @@ func take_interval(extra: Dictionary = {}) -> Dictionary:
 		"frames": _iv_frames,
 		"fps_avg": snappedf(_iv_frames / interval_s, 0.1),
 		"fps_min": snappedf(1000.0 / maxf(_iv_max_ms, 1e-3), 0.1),
+		"fps_1pct_low": snappedf(1000.0 / maxf(p99_ms, 1e-3), 0.1) if p99_ms > 0.0 else 0.0,
 		"frame_time_avg_ms": snappedf(_iv_ms / _iv_frames, 0.01),
+		"frame_time_p99_ms": snappedf(p99_ms, 0.01),
 		"frame_time_max_ms": snappedf(_iv_max_ms, 0.01),
 		"hitch_count": _iv_hitches,
 	}
@@ -81,6 +89,7 @@ func take_interval(extra: Dictionary = {}) -> Dictionary:
 	_iv_ms = 0.0
 	_iv_max_ms = 0.0
 	_iv_hitches = 0
+	_iv_histogram.fill(0)
 	return sample
 
 
@@ -88,7 +97,7 @@ func summary(duration_s: float, extra: Dictionary = {}) -> Dictionary:
 	if _frames == 0:
 		return {"duration_s": snappedf(duration_s, 0.1), "frames": 0}
 	var total_s: float = maxf(_total_ms / 1000.0, 1e-6)
-	var p99_ms: float = _percentile_ms(0.99)
+	var p99_ms: float = _percentile_ms(_histogram, _frames, _worst_ms, 0.99)
 	var out := {
 		"duration_s": snappedf(duration_s, 0.1),
 		"frames": _frames,
@@ -112,15 +121,15 @@ func frames_tracked() -> int:
 	return _frames
 
 
-func _percentile_ms(p: float) -> float:
-	if _frames == 0:
+func _percentile_ms(histogram: PackedInt32Array, frames: int, worst_ms: float, p: float) -> float:
+	if frames == 0:
 		return 0.0
-	var target: float = p * float(_frames)
+	var target: float = p * float(frames)
 	var cumulative: int = 0
-	for i in _histogram.size():
-		cumulative += _histogram[i]
+	for i in histogram.size():
+		cumulative += histogram[i]
 		if float(cumulative) >= target:
 			if i >= OVERFLOW_BUCKET:
-				return _worst_ms
+				return worst_ms
 			return float(i + 1) * BUCKET_MS
-	return _worst_ms
+	return worst_ms

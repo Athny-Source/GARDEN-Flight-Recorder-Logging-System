@@ -19,6 +19,13 @@ Status: implemented and verified with the headless acceptance suite and a window
 | FPS performance logging | `performance.jsonl` sample every 5 s (avg/min FPS, frame time avg/max, hitches, draw calls, objects, VRAM, RAM, cell, ping). End-of-session `performance_summary.json` with avg FPS, 1% low, min FPS, frame-time p99/worst, and 50/250/1000 ms hitch counts. |
 | Internet latency probe | Background thread measuring TCP connect time every 15 s to configurable targets (defaults Cloudflare 1.1.1.1:53 and Google 8.8.8.8:53). `network.jsonl`, WARN on failure or over 200 ms, latest ms in ring, perf samples and snapshots. |
 | Diagnostics mode gate | Off unless `GARDEN_DIAGNOSTICS=1` (launcher), `--garden-diagnostics` or the build default enables it. See `docs/diagnostics-mode-proposal.md`. |
+| Load / transition timing | `timings.jsonl`: `startup_to_first_frame`, cell loads, shader warmup, saves and any host-timed transition through `log_timing()` / `begin_timing()` + `end_timing()`. Over `slow_load_ms` also logs `PERF SLOW_TIMING` WARN. |
+| Mods / load order and settings | `system_info.json` gains `settings` (max FPS, vsync, window mode, physics ticks, AA/scaling/lighting project settings), `audio` (driver, mix rate, output latency, buses), `gpu.driver_info`, `display.dpi`, `cmdline_user_args`, and `mods` parsed from `plugins.txt` (hash + list). `probe_plugins()` / `record_plugins()` write `mods.json` and log `SYSTEM MOD_LIST`. |
+| Last-breath marker | `last_known_state.json`, rewritten atomically every 2 s with uptime, frame, FPS, frame time, cell, position, last event, last input, NPC and ping state, `clean_exit: false`. A watchdog freeze writes `frozen: true` + freeze dump path; clean shutdown writes `clean_exit: true`. Survives hard crashes as a post-mortem anchor. |
+| Memory growth and alerts | `performance.jsonl` adds `memory_static_mb`, `peak_ram_mb`, `peak_vram_mb`, per-sample `fps_1pct_low` and `frame_time_p99_ms`. `PERF MEMORY_HIGH` WARN when RAM/VRAM crosses `memory_warn_ram_mb` / `memory_warn_vram_mb`. Summary carries memory peaks and `frame_hitch_events`. |
+| Cell, streaming, scripts | Auto `CELL CELL_ENTER` / `CELL_EXIT` (with `time_in_cell_s`) from root meta `current_cell`; `log_cell_enter(cell, load_ms)` adds a `cell_load` timing; `log_streaming({...})` writes `streaming.jsonl` (backlog, HLOD/texture/material misses); `log_script_call(name, ms)` writes `scripts.jsonl` and warns `SCRIPT SLOW_CALL` over `slow_script_ms`. |
+| Repro and game breadcrumbs | Input breadcrumb ring (keys/buttons only, no text) attached to snapshot state as `recent_input` and to the last-breath marker. Game markers via `log_quest_stage`, `log_location`, `log_save`, `log_load`, `log_player_state` / `mark(kind, data)` write `markers.jsonl` and `GAME` events. |
+| Asset, audio and network session checks | Manual snapshots run `run_asset_audit()`: `assets.jsonl` + `ASSET AUDIT` event listing null meshes / missing materials (max 50 paths). Snapshot state gains `audio` (player/playing/missing-stream counts) and `network` (latest `log_network_stats()` sample: bytes, packets, loss %, jitter, RTT, peers). |
 
 ## Repository layout
 
@@ -34,8 +41,9 @@ Status: implemented and verified with the headless acceptance suite and a window
 | `systems/diagnostics/system_probe.gd` | PC specs collector (OS, CPU, RAM, GPU, display, engine). |
 | `systems/diagnostics/performance_tracker.gd` | Frame-time accumulator, FPS interval samples, histogram-based 1% low summary. |
 | `systems/diagnostics/latency_probe.gd` | Background TCP-connect latency probe with configurable targets. |
+| `systems/diagnostics/asset_auditor.gd` | On-demand mesh/audio integrity scan for `assets.jsonl`. |
 | `demo/` | Manual demo scene: fake player, healthy actor and two broken actors, F10 support. |
-| `tests/test_diagnostics.gd` | 60-check headless acceptance suite (session start, system info, dedup, ring, snapshots, performance, latency, NPC audit, hitch, freeze, shutdown). |
+| `tests/test_diagnostics.gd` | 97-check headless acceptance suite (session start, system info, plugins, dedup, ring, snapshots, performance, latency, timings/cells, streaming/scripts/markers, last-breath/memory alerts, input/audio/asset audit, NPC audit, hitch, freeze, shutdown). |
 | `tests/screenshot_smoke.gd` | Windowed smoke test: real JPG and PNG files plus paired state JSON, real GPU adapter, performance sample. |
 | `tests/run_tests.sh` | Runs import, headless suite, and the windowed smoke test when a display exists. |
 | `docs/design.md` | Architecture, threading model, data schemas, integration checklist, acceptance matrix, limits. |
@@ -55,13 +63,21 @@ Status: implemented and verified with the headless acceptance suite and a window
 Logs land in `user://diagnostic_logs/session_YYYY-MM-DD_HH-MM-SS/`.
 
 ```
-system_info.json          # PC specs snapshot (OS, CPU, RAM, GPU, display, engine)
+system_info.json          # PC specs: OS, CPU, RAM, GPU, display, settings, audio, mods, engine
 events.jsonl              # every structured event, one JSON object per line
 session.log               # same events, human-readable
-performance.jsonl         # FPS sample per perf_sample_interval (5 s)
-performance_summary.json  # end-of-session FPS stats, 1% low, hitch counts, ping block
+performance.jsonl         # FPS sample per perf_sample_interval (5 s) with 1% low, peaks, ping
+performance_summary.json  # end-of-session FPS stats, 1% low, hitch counts, memory peaks, ping block
 network.jsonl             # latency probe results (TCP connect ms per target)
+network_session.jsonl     # in-game network stats samples (bytes, packets, loss, jitter, RTT)
+timings.jsonl             # load/transition timings (startup, cell loads, shader warmup, saves)
+mods.json                 # active plugin list + plugins.txt hash
+markers.jsonl             # game breadcrumbs (quest stage, location, save, load, player state)
+scripts.jsonl             # script call timings (+ SCRIPT SLOW_CALL events over threshold)
+streaming.jsonl           # streaming backlog / HLOD / cache miss samples
 npc_errors.jsonl          # actor anomaly records
+assets.jsonl              # asset audit results (null meshes, missing materials, audio)
+last_known_state.json     # last-breath marker, rewritten every 2 s and on freeze/shutdown
 ring_dumps/               # dump_NNNN_HHMMSS.json (event/manual), freeze_NNNN_HHMMSS.json (watchdog)
 snapshots/                # auto_*.jpg/.json, event_*.jpg/.json, manual_*.png/.json
 ```
@@ -91,6 +107,28 @@ All knobs are exported on the `GardenDiagnostics` node (editable in the inspecto
 | `latency_interval` / `latency_timeout_ms` | 15.0 / 1500 | Probe cadence and per-target connect timeout. |
 | `latency_warn_ms` / `latency_alert_cooldown` | 200.0 / 60.0 | High-latency threshold and alert cooldown. |
 | `latency_targets` | Cloudflare 1.1.1.1:53, Google 8.8.8.8:53 | List of `{label, host, port}` targets; point at the game server if preferred. |
+| `plugins_txt_path` | "" | Explicit plugins.txt path; otherwise `GARDEN_PLUGINS_TXT` env var, then `user://plugins.txt`. |
+| `slow_load_ms` / `slow_script_ms` | 2000.0 / 50.0 | Thresholds for `SLOW_TIMING` and `SLOW_CALL` warnings. |
+| `lastbreath_interval` | 2.0 | Seconds between last-breath marker rewrites. |
+| `memory_warn_ram_mb` / `memory_warn_vram_mb` | 8192.0 / 0.0 | `MEMORY_HIGH` thresholds (0 disables). |
+| `memory_alert_cooldown` | 60.0 | Minimum seconds between memory alerts. |
+| `input_history_size` | 32 | Input breadcrumbs kept in RAM (key/button names only). |
+| `asset_audit_on_snapshot` | true | Run the tree-wide asset audit on manual snapshots. |
+
+## Host API for engine hooks
+
+Call these from the G.A.R.D.E.N adapter (all are safe no-ops for slots that do not exist yet):
+
+| Call | Purpose |
+| --- | --- |
+| `log_timing(name, ms, extra)` / `begin_timing()` + `end_timing(name, start)` | Shader warmup, cell loads, save loads, any timed transition. |
+| `log_cell_enter(cell, load_ms, extra)` / `log_cell_exit(cell)` | Explicit cell transitions; auto-detected from `current_cell` meta too. |
+| `log_streaming({backlog, hlod_misses, texture_misses, ...})` | Streaming queue / cache samples. |
+| `log_script_call(name, ms, extra)` | Slow Papyrus/GDScript call timings. |
+| `log_quest_stage(quest, stage)`, `log_location(name)`, `log_save(name)`, `log_load(name)`, `log_player_state(state, extra)` | Game-state breadcrumbs. |
+| `log_network_stats({bytes_sent, bytes_received, loss_pct, jitter_ms, rtt_ms, peers, ...})` | In-game session network stats. |
+| `probe_plugins(path)` / `record_plugins(plugins, source)` | Load order from plugins.txt or from the game's loader. |
+| `run_asset_audit()` | Mesh/audio integrity scan (also runs on manual snapshots). |
 
 ## Running the tests
 
@@ -108,11 +146,11 @@ godot --path . --resolution 480x270 res://tests/screenshot_smoke.tscn
 godot --path . --quit-after 1400   # manual demo scene
 ```
 
-Verified output on Godot 4.8 stable: headless suite 60 passed, 0 failed; windowed smoke test all checks passed (real 5.6 KB JPGs and a 5.4 KB PNG paired with state JSON, real NVIDIA adapter in `system_info.json`, `performance.jsonl` written); demo run recorded `NPC_ERROR` for both broken actors, `FRAME_HITCH`, `SNAPSHOT AUTO/EVENT` and a clean `SESSION_END` with exit code 0. Gate check: `GARDEN_DIAGNOSTICS=0` creates no session folder.
+Verified output on Godot 4.8 stable: headless suite 97 passed, 0 failed (two consecutive runs); windowed smoke test all checks passed twice (real JPG/PNG snapshots paired with state JSON, real NVIDIA adapter in `system_info.json`, `performance.jsonl` written); demo run recorded `NPC_ERROR` for both broken actors, `FRAME_HITCH`, `SNAPSHOT AUTO/EVENT` and a clean `SESSION_END` with exit code 0. Gate check: `GARDEN_DIAGNOSTICS=0` creates no session folder.
 
 ## Proposed: Diagnostics mode (launcher)
 
-The intended use is a **Diagnostics mode** switch in the GARDEN launcher. Off by default; when checked, the launcher starts the game with `GARDEN_DIAGNOSTICS=1` and the game writes one zip-able session folder. Everything is local, no uploads. Full proposal: `docs/diagnostics-mode-proposal.md`. Launcher UI is not built yet; the engine side is implemented and tested here.
+The intended use is a **Diagnostics mode** switch in the GARDEN launcher. Off by default; when checked, the launcher starts the game with `GARDEN_DIAGNOSTICS=1` and the game writes one zip-able session folder. Everything is local and automatic upload is explicitly out of scope: next to the Diagnostics switch the launcher concept has a **"Send diagnostics to developers"** button that the user presses to send the latest session (see the proposal doc). Full proposal: `docs/diagnostics-mode-proposal.md`. Launcher UI is not built yet; the engine side is implemented and tested here.
 
 ### List of loggings
 
@@ -128,6 +166,13 @@ The intended use is a **Diagnostics mode** switch in the GARDEN launcher. Off by
 | NPC anomalies | `npc_errors.jsonl`, `NPC_ERROR` events | every 2 s within 50 m | NaN transform, fell below y = -500, unreachable nav target, null mesh, missing material, no meshes, Papyrus errors; id, form id, distance, position, AI package, nav state |
 | Hitches and freezes | `events.jsonl` (`FRAME_HITCH`, `MAIN_THREAD_FREEZE`) | live, watchdog 500 ms | frame over threshold; stall over 3 s with freeze dump written from the watchdog thread |
 | Internet latency | `network.jsonl`, `NET LATENCY_HIGH` / `NET LATENCY_FAILED` | every 15 s per target | TCP connect ms and outcome per target (defaults Cloudflare/Google DNS; configurable), WARN over 200 ms or on failure, ping in ring/perf/snapshots |
+| Load / transition timings | `timings.jsonl`, `PERF SLOW_TIMING` | per event | startup to first frame (auto), cell loads, shader warmup, saves, host-timed transitions with ms and extras; WARN over 2 s |
+| Mods and settings | `system_info.json` (`mods`, `settings`, `audio`, `gpu.driver_info`, `display.dpi`, `cmdline_user_args`), `mods.json`, `SYSTEM MOD_LIST` | once per launch / on probe | plugins.txt path, hash, ordered plugin list; max FPS, vsync, window mode, physics ticks, AA/scaling/lighting settings; audio driver, mix rate, latency, buses; GPU driver info; DPI; user CLI args |
+| Last-breath marker | `last_known_state.json` | every 2 s, on freeze, at exit | uptime, frame, FPS, frame time, cell, position, last event, last input, NPC and ping state, `clean_exit` flag; watchdog freeze adds `frozen`, `freeze_ms`, `freeze_dump` |
+| Memory growth and alerts | `performance.jsonl` extras, `PERF MEMORY_HIGH` | per perf sample | static memory MB, peak RAM/VRAM, per-interval 1% low and frame-time p99; WARN when RAM/VRAM crosses configured thresholds (peak also in summary) |
+| Cell / streaming / scripts | `CELL CELL_ENTER` / `CELL_EXIT` events, `streaming.jsonl`, `scripts.jsonl`, `SCRIPT SLOW_CALL` | cell change, 1 Hz auto; host-driven | cell name, load_ms, time in cell; streaming backlog and HLOD/texture/material misses; script call name + ms, WARN over 50 ms |
+| Repro breadcrumbs | snapshot state `recent_input`, `last_known_state.json` `last_input`, `markers.jsonl`, `GAME` events | live / host-driven | last 32 key and mouse/pad button presses (no text entry); quest stages, locations, saves, loads, player state (death, respawn...) |
+| Asset / audio / network session | `assets.jsonl`, `ASSET AUDIT`, snapshot state `audio`, `network_session.jsonl` | manual snapshots, host-driven | null meshes and missing materials with node paths, audio player/playing/missing-stream counts, audio config; network bytes, packets, loss %, jitter, RTT, peers per sample |
 
 ## Notes and limits
 

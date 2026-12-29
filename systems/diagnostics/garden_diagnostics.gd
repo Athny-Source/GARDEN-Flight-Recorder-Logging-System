@@ -23,6 +23,7 @@ const NpcAuditorScript = preload("res://systems/diagnostics/npc_auditor.gd")
 const SystemProbeScript = preload("res://systems/diagnostics/system_probe.gd")
 const PerfTrackerScript = preload("res://systems/diagnostics/performance_tracker.gd")
 const LatencyProbeScript = preload("res://systems/diagnostics/latency_probe.gd")
+const AssetAuditorScript = preload("res://systems/diagnostics/asset_auditor.gd")
 
 # --- Configuration ---------------------------------------------------------
 @export var session_root: String = "user://diagnostic_logs"
@@ -64,6 +65,18 @@ const LatencyProbeScript = preload("res://systems/diagnostics/latency_probe.gd")
 	{"label": "google", "host": "8.8.8.8", "port": 53},
 ]
 
+# Load/transition timing, mods list, last-breath marker, memory alerts, breadcrumbs.
+@export var plugins_txt_path: String = ""
+@export var slow_load_ms: float = 2000.0
+@export var slow_script_ms: float = 50.0
+@export var lastbreath_interval: float = 2.0
+@export var memory_warn_ram_mb: float = 8192.0
+@export var memory_warn_vram_mb: float = 0.0  # 0 disables the VRAM alert
+@export var memory_alert_cooldown: float = 60.0
+@export var input_history_size: int = 32
+@export var asset_audit_on_snapshot: bool = true
+@export var collect_audio_in_state: bool = true
+
 # --- Runtime ---------------------------------------------------------------
 var session_dir: String = ""
 var writer = null
@@ -82,6 +95,19 @@ var _ping_samples: int = 0
 var _ping_failures: int = 0
 var _ping_ok_ms_sum: float = 0.0
 var _last_latency_alert_msec: int = -1000000
+var _lastbreath_timer: float = 0.0
+var _first_frame_timing_logged: bool = false
+var _last_event_cat: String = ""
+var _last_event_code: String = ""
+var _last_event_ts: String = ""
+var _input_history: Array = []
+var _last_cell: String = ""
+var _cell_entered_msec: int = 0
+var _peak_ram_mb: float = 0.0
+var _peak_vram_mb: float = 0.0
+var _last_memory_alert_msec: int = -1000000
+var _network_stats: Dictionary = {}
+var _total_hitch_events: int = 0
 var _session_start_msec: int = 0
 var _shutting_down: bool = false
 var _headless: bool = false
@@ -122,8 +148,10 @@ func _ready() -> void:
 	perf.hitch_ms = frame_hitch_ms
 	_setup_default_keybind()
 
-	var system_info: Dictionary = SystemProbeScript.collect()
+	var system_info: Dictionary = SystemProbeScript.collect(plugins_txt_path)
 	writer.post_text(session_dir.path_join("system_info.json"), JSON.stringify(system_info, "	"))
+	if int(system_info.get("mods", {}).get("count", 0)) > 0:
+		_record_plugins(system_info.get("mods", {}))
 
 	if enable_engine_logger:
 		engine_logger = LoggerScript.new()
@@ -199,11 +227,20 @@ func _process(delta: float) -> void:
 	_frames_processed += 1
 	var now_ms := Time.get_ticks_msec()
 
+	if not _first_frame_timing_logged:
+		_first_frame_timing_logged = true
+		log_timing("startup_to_first_frame", float(now_ms - _session_start_msec), {"headless": _headless})
+
 	if perf != null:
 		perf.hitch_ms = frame_hitch_ms
 		perf.track(_frame_ms)
 
 	_drain_latency(now_ms)
+
+	_lastbreath_timer += delta
+	if _lastbreath_timer >= maxf(0.1, lastbreath_interval):
+		_lastbreath_timer = 0.0
+		_publish_last_known_state(false)
 
 	_perf_timer += delta
 	if _perf_timer >= maxf(0.05, perf_sample_interval):
@@ -212,6 +249,7 @@ func _process(delta: float) -> void:
 
 	# Frame hitch detection (skip the first few startup frames).
 	if _frames_processed > 5 and _frame_ms > frame_hitch_ms:
+		_total_hitch_events += 1
 		var hitch_event := _make_event("PERF", "FRAME_HITCH", {
 			"frame_time_ms": snappedf(_frame_ms, 0.01),
 			"fps": Engine.get_frames_per_second(),
@@ -248,6 +286,32 @@ func _unhandled_input(event: InputEvent) -> void:
 		trigger_snapshot("manual", true)
 
 
+## Input breadcrumbs: key and button presses only (no text entry, no mouse position).
+## Stored in RAM and attached to snapshot state and the last-breath marker as repro context.
+func _input(event: InputEvent) -> void:
+	if _disabled or _shutting_down:
+		return
+	var label := ""
+	if event is InputEventKey:
+		var key := event as InputEventKey
+		if key.pressed and not key.echo:
+			var code: int = key.physical_keycode if key.physical_keycode != 0 else key.keycode
+			label = "Key:%s" % OS.get_keycode_string(code)
+	elif event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.pressed:
+			label = "Mouse:%d" % int(mb.button_index)
+	elif event is InputEventJoypadButton:
+		var jb := event as InputEventJoypadButton
+		if jb.pressed:
+			label = "Pad:%d" % jb.button_index
+	if label == "":
+		return
+	_input_history.append({"ts": Time.get_datetime_string_from_system(), "input": label})
+	while _input_history.size() > maxi(1, input_history_size):
+		_input_history.pop_front()
+
+
 func _exit_tree() -> void:
 	shutdown()
 
@@ -277,6 +341,9 @@ func log_event(category: String, code: String, payload: Dictionary = {}, level: 
 func _emit_entry(entry: Dictionary) -> void:
 	if writer == null:
 		return
+	_last_event_cat = str(entry.get("cat", ""))
+	_last_event_code = str(entry.get("code", ""))
+	_last_event_ts = str(entry.get("ts", ""))
 	writer.append("events.jsonl", JSON.stringify(entry))
 	writer.append("session.log", _format_text_line(entry))
 	var level: String = entry.get("level", "INFO")
@@ -394,6 +461,9 @@ func trigger_snapshot(tag: String, lossless: bool = false, reason: String = "") 
 	if tag == "event" or tag == "manual":
 		ring_dump = _write_ring_dump(tag)
 
+	if tag == "manual" and asset_audit_on_snapshot:
+		run_asset_audit()
+
 	log_event("SNAPSHOT", tag.to_upper(), {
 		"image": image_path if image_error == "" else "",
 		"image_error": image_error,
@@ -432,10 +502,32 @@ func _collect_full_state_dump(trigger: String, image_path: String, reason: Strin
 			"cell": _current_cell(),
 		},
 		"nearby_npcs": npcs,
+		"recent_input": _input_history.duplicate(true),
+		"network": _network_stats.duplicate(true),
 	}
+	if collect_audio_in_state:
+		dump["audio"] = _collect_audio_state()
 	if reason != "":
 		dump["reason"] = reason
 	return dump
+
+
+func _collect_audio_state() -> Dictionary:
+	var out := {"players": 0, "playing": 0, "missing_stream": 0}
+	if not is_inside_tree():
+		return out
+	var tree := get_tree()
+	if tree == null:
+		return out
+	for type_name in ["AudioStreamPlayer", "AudioStreamPlayer2D", "AudioStreamPlayer3D"]:
+		for node in tree.root.find_children("*", type_name, true, false):
+			out["players"] = int(out["players"]) + 1
+			var player := node as Node
+			if player.has_method("is_playing") and player.call("is_playing"):
+				out["playing"] = int(out["playing"]) + 1
+			if player.get("stream") == null:
+				out["missing_stream"] = int(out["missing_stream"]) + 1
+	return out
 
 
 func _performance_dict() -> Dictionary:
@@ -457,9 +549,18 @@ func _performance_dict() -> Dictionary:
 func _flush_perf_sample() -> void:
 	if perf == null or writer == null:
 		return
+	var ram_mb: float = snappedf(Performance.get_monitor(Performance.MEMORY_STATIC) / 1048576.0, 0.1)
+	var vram_mb: float = snappedf(Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED) / 1048576.0, 0.1)
+	if ram_mb > _peak_ram_mb:
+		_peak_ram_mb = ram_mb
+	if vram_mb > _peak_vram_mb:
+		_peak_vram_mb = vram_mb
 	var sample: Dictionary = perf.take_interval({
-		"vram_mb": snappedf(Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED) / 1048576.0, 0.1),
-		"ram_mb": snappedf(Performance.get_monitor(Performance.MEMORY_STATIC) / 1048576.0, 0.1),
+		"vram_mb": vram_mb,
+		"ram_mb": ram_mb,
+		"memory_static_mb": ram_mb,
+		"peak_ram_mb": _peak_ram_mb,
+		"peak_vram_mb": _peak_vram_mb,
 		"draw_calls": int(Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)),
 		"active_objects": int(Performance.get_monitor(Performance.OBJECT_COUNT)),
 		"cell": _current_cell(),
@@ -468,6 +569,29 @@ func _flush_perf_sample() -> void:
 	})
 	if not sample.is_empty():
 		writer.append("performance.jsonl", JSON.stringify(sample))
+		_check_memory_alerts(ram_mb, vram_mb)
+
+
+func _check_memory_alerts(ram_mb: float, vram_mb: float) -> void:
+	var now_ms := Time.get_ticks_msec()
+	if now_ms - _last_memory_alert_msec < int(maxf(0.0, memory_alert_cooldown) * 1000.0):
+		return
+	var over_ram: bool = memory_warn_ram_mb > 0.0 and ram_mb >= memory_warn_ram_mb
+	var over_vram: bool = memory_warn_vram_mb > 0.0 and vram_mb >= memory_warn_vram_mb
+	if not over_ram and not over_vram:
+		return
+	_last_memory_alert_msec = now_ms
+	var payload := {
+		"ram_mb": ram_mb,
+		"vram_mb": vram_mb,
+		"ram_warn_mb": memory_warn_ram_mb,
+		"vram_warn_mb": memory_warn_vram_mb,
+		"peak_ram_mb": _peak_ram_mb,
+		"peak_vram_mb": _peak_vram_mb,
+		"suppressed_count": 0,
+	}
+	var key: String = "MEMORY|RAM" if over_ram else "MEMORY|VRAM"
+	_emit_many(dedup.submit(key, _make_event("PERF", "MEMORY_HIGH", payload, "WARN"), now_ms, _dedup_window_ms()))
 
 
 # ---------------------------------------------------------------------------
@@ -537,6 +661,14 @@ func _push_telemetry() -> void:
 		return
 	ring.capacity = maxi(1, ring_capacity)
 	var player := _get_player()
+	var cell := _current_cell()
+	if cell != _last_cell:
+		if _last_cell != "" and _last_cell != "UNKNOWN":
+			log_cell_exit(_last_cell)
+		if cell != "UNKNOWN":
+			log_cell_enter(cell)
+		else:
+			_last_cell = cell
 	ring.push({
 		"ts": Time.get_datetime_string_from_system(),
 		"frame": Engine.get_process_frames(),
@@ -545,7 +677,7 @@ func _push_telemetry() -> void:
 		"ram_mb": snappedf(Performance.get_monitor(Performance.MEMORY_STATIC) / 1048576.0, 0.1),
 		"vram_mb": snappedf(Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED) / 1048576.0, 0.1),
 		"pos": _vec3_array(player.global_position) if player != null else [],
-		"cell": _current_cell(),
+		"cell": cell,
 		"npc_count": _nearby_npc_count,
 		"npc_errors": _nearby_npc_error_count,
 		"ping_ms": snappedf(_last_ping_ms, 0.01),
@@ -639,6 +771,250 @@ func _on_main_thread_freeze(elapsed_ms: int) -> void:
 	writer.append_now("events.jsonl", PackedStringArray([JSON.stringify(event)]))
 	writer.append_now("session.log", PackedStringArray([_format_text_line(event)]))
 
+	# Last-breath marker for post-mortems, built from thread-safe values only.
+	var marker := {
+		"ts": Time.get_datetime_string_from_system(),
+		"session_dir": session_dir,
+		"clean_exit": false,
+		"frozen": true,
+		"freeze_ms": elapsed_ms,
+		"frame": frame,
+		"freeze_dump": dump_rel,
+		"last_event": {"cat": "SYSTEM", "code": "MAIN_THREAD_FREEZE", "ts": Time.get_datetime_string_from_system()},
+		"last_ring_entry": last_entry,
+		"headless": _headless,
+	}
+	writer.write_text_now(session_dir.path_join("last_known_state.json"), JSON.stringify(marker, "	"))
+
+
+# ---------------------------------------------------------------------------
+# Load timing, mods, streaming, script telemetry, markers, asset audit, network stats
+# ---------------------------------------------------------------------------
+
+## Log a load or transition duration in ms. Appends to timings.jsonl; a duration at or
+## above slow_load_ms also emits a PERF SLOW_TIMING WARN event (deduplicated per name).
+func log_timing(name: String, ms: float, extra: Dictionary = {}) -> Dictionary:
+	var snapped := snappedf(ms, 0.01)
+	var entry := {
+		"ts": Time.get_datetime_string_from_system(),
+		"frame": Engine.get_process_frames(),
+		"name": name,
+		"ms": snapped,
+	}
+	for key in extra.keys():
+		entry[key] = extra[key]
+	if writer != null:
+		writer.append("timings.jsonl", JSON.stringify(entry))
+	if ms >= slow_load_ms:
+		var payload := {"name": name, "ms": snapped, "threshold_ms": slow_load_ms, "suppressed_count": 0}
+		for key in extra.keys():
+			payload[key] = extra[key]
+		var now_ms := Time.get_ticks_msec()
+		_emit_many(dedup.submit("TIMING|%s" % name, _make_event("PERF", "SLOW_TIMING", payload, "WARN"), now_ms, _dedup_window_ms()))
+	return entry
+
+
+## Start mark for begin/end timing around a load or transition.
+func begin_timing(_name: String = "") -> int:
+	return Time.get_ticks_msec()
+
+
+func end_timing(name: String, start_msec: int, extra: Dictionary = {}) -> Dictionary:
+	return log_timing(name, float(Time.get_ticks_msec() - start_msec), extra)
+
+
+## Cell enter with optional load duration. Auto-detected from the root "current_cell"
+## meta every ring tick; call this explicitly to attach load_ms or extra data.
+func log_cell_enter(cell: String, load_ms: float = -1.0, extra: Dictionary = {}) -> void:
+	_last_cell = cell
+	_cell_entered_msec = Time.get_ticks_msec()
+	var payload := {"cell": cell}
+	for key in extra.keys():
+		payload[key] = extra[key]
+	if load_ms >= 0.0:
+		payload["load_ms"] = snappedf(load_ms, 0.01)
+		log_timing("cell_load", load_ms, {"cell": cell})
+	log_event("CELL", "CELL_ENTER", payload)
+
+
+func log_cell_exit(cell: String, extra: Dictionary = {}) -> void:
+	var payload := {"cell": cell}
+	if _cell_entered_msec > 0:
+		payload["time_in_cell_s"] = snappedf((Time.get_ticks_msec() - _cell_entered_msec) / 1000.0, 0.1)
+	for key in extra.keys():
+		payload[key] = extra[key]
+	log_event("CELL", "CELL_EXIT", payload)
+	if _last_cell == cell:
+		_last_cell = ""
+
+
+## Streaming/HLOD/cache sample (backlog, hlod_misses, texture_misses, material_misses...).
+func log_streaming(sample: Dictionary) -> void:
+	if writer == null:
+		return
+	var entry := {"ts": Time.get_datetime_string_from_system(), "frame": Engine.get_process_frames()}
+	for key in sample.keys():
+		entry[key] = sample[key]
+	writer.append("streaming.jsonl", JSON.stringify(entry))
+
+
+## Script/VM telemetry: one scripts.jsonl record per call; calls at or above
+## slow_script_ms emit a SCRIPT SLOW_CALL WARN event (deduplicated per name).
+func log_script_call(name: String, ms: float, extra: Dictionary = {}) -> void:
+	if writer == null:
+		return
+	var entry := {
+		"ts": Time.get_datetime_string_from_system(),
+		"frame": Engine.get_process_frames(),
+		"name": name,
+		"ms": snappedf(ms, 0.01),
+	}
+	for key in extra.keys():
+		entry[key] = extra[key]
+	writer.append("scripts.jsonl", JSON.stringify(entry))
+	if ms >= slow_script_ms:
+		var payload := {"name": name, "ms": snappedf(ms, 0.01), "threshold_ms": slow_script_ms, "suppressed_count": 0}
+		for key in extra.keys():
+			payload[key] = extra[key]
+		var now_ms := Time.get_ticks_msec()
+		_emit_many(dedup.submit("SCRIPT|%s" % name, _make_event("SCRIPT", "SLOW_CALL", payload, "WARN"), now_ms, _dedup_window_ms()))
+
+
+## Network session sample (bytes_sent/received, packets_sent/received, loss_pct,
+## jitter_ms, rtt_ms, peers, endpoint...). Stored as the latest sample for snapshots.
+func log_network_stats(sample: Dictionary) -> Dictionary:
+	var entry := {"ts": Time.get_datetime_string_from_system(), "frame": Engine.get_process_frames()}
+	for key in sample.keys():
+		entry[key] = sample[key]
+	_network_stats = entry.duplicate(true)
+	if writer != null:
+		writer.append("network_session.jsonl", JSON.stringify(entry))
+	return entry
+
+
+## Game-state breadcrumb: writes markers.jsonl and a GAME event with code = kind.upper().
+func mark(kind: String, data: Dictionary = {}) -> Dictionary:
+	var code := kind.to_upper()
+	if writer != null:
+		writer.append("markers.jsonl", JSON.stringify({
+			"ts": Time.get_datetime_string_from_system(),
+			"frame": Engine.get_process_frames(),
+			"kind": code,
+			"data": data,
+		}))
+	return log_event("GAME", code, data, "INFO")
+
+
+func log_quest_stage(quest: String, stage: int, extra: Dictionary = {}) -> void:
+	var data := {"quest": quest, "stage": stage}
+	for key in extra.keys():
+		data[key] = extra[key]
+	mark("quest_stage", data)
+
+
+func log_location(location_name: String, extra: Dictionary = {}) -> void:
+	var data := {"location": location_name}
+	for key in extra.keys():
+		data[key] = extra[key]
+	mark("location", data)
+
+
+func log_save(save_name: String, extra: Dictionary = {}) -> void:
+	var data := {"save": save_name}
+	for key in extra.keys():
+		data[key] = extra[key]
+	mark("save", data)
+
+
+func log_load(save_name: String, extra: Dictionary = {}) -> void:
+	var data := {"save": save_name}
+	for key in extra.keys():
+		data[key] = extra[key]
+	mark("load", data)
+
+
+func log_player_state(state: String, extra: Dictionary = {}) -> void:
+	var data := {"state": state}
+	for key in extra.keys():
+		data[key] = extra[key]
+	mark("player_state", data)
+
+
+## Read a plugins.txt (explicit path, then GARDEN_PLUGINS_TXT, then user://plugins.txt),
+## write mods.json, log SYSTEM MOD_LIST and return the parsed info.
+func probe_plugins(path: String = "") -> Dictionary:
+	var info: Dictionary = SystemProbeScript.probe_plugins(path)
+	_record_plugins(info)
+	return info
+
+
+## Record an already-parsed active plugin list (for hosts that read their own load order).
+func record_plugins(plugins: Array, source: String = "runtime") -> Dictionary:
+	var info := {"source": source, "count": plugins.size(), "plugins": plugins, "sha256": ""}
+	_record_plugins(info)
+	return info
+
+
+func _record_plugins(info: Dictionary) -> void:
+	if writer == null:
+		return
+	writer.post_text(session_dir.path_join("mods.json"), JSON.stringify(info, "\t"))
+	log_event("SYSTEM", "MOD_LIST", {
+		"source": info.get("source", ""),
+		"count": info.get("count", 0),
+		"plugins": info.get("plugins", []),
+	})
+
+
+## Scan the loaded tree for mesh/audio problems (null mesh, missing material, audio
+## players without streams). Writes assets.jsonl and logs ASSET AUDIT. Heavy on big worlds:
+## triggered by manual snapshots and explicit calls, never per frame.
+func run_asset_audit() -> Dictionary:
+	if not is_inside_tree():
+		return {}
+	var result: Dictionary = AssetAuditorScript.audit(get_tree())
+	if writer != null:
+		var record := {"ts": Time.get_datetime_string_from_system(), "frame": Engine.get_process_frames()}
+		for key in result.keys():
+			record[key] = result[key]
+		writer.append("assets.jsonl", JSON.stringify(record))
+	var level := "WARN" if int(result.get("issue_count", 0)) > 0 else "INFO"
+	log_event("ASSET", "AUDIT", {
+		"meshes_scanned": result.get("meshes_scanned", 0),
+		"issue_count": result.get("issue_count", 0),
+		"audio_players": result.get("audio_players", 0),
+		"audio_missing_stream": result.get("audio_missing_stream", 0),
+	}, level)
+	return result
+
+
+## Snapshot of the last known state, rewritten atomically every lastbreath_interval so a
+## hard crash leaves a readable marker of what was happening (last event, input, cell...).
+func _publish_last_known_state(clean_exit: bool, extra: Dictionary = {}) -> void:
+	if writer == null:
+		return
+	var player := _get_player()
+	var state := {
+		"ts": Time.get_datetime_string_from_system(),
+		"session_dir": session_dir,
+		"clean_exit": clean_exit,
+		"uptime_s": snappedf((Time.get_ticks_msec() - _session_start_msec) / 1000.0, 0.1),
+		"frame": Engine.get_process_frames(),
+		"fps": Engine.get_frames_per_second(),
+		"frame_time_ms": snappedf(_frame_ms, 0.01),
+		"cell": _current_cell(),
+		"pos": _vec3_array(player.global_position) if player != null else [],
+		"last_event": {"cat": _last_event_cat, "code": _last_event_code, "ts": _last_event_ts},
+		"last_input": _input_history.back() if not _input_history.is_empty() else {},
+		"npc_count": _nearby_npc_count,
+		"npc_errors": _nearby_npc_error_count,
+		"ping_ms": snappedf(_last_ping_ms, 0.01),
+		"headless": _headless,
+	}
+	for key in extra.keys():
+		state[key] = extra[key]
+	writer.post_atomic_text(session_dir.path_join("last_known_state.json"), JSON.stringify(state, "\t"))
+
 
 # ---------------------------------------------------------------------------
 # Scene access helpers
@@ -719,6 +1095,8 @@ func shutdown() -> void:
 		var duration_s: float = (Time.get_ticks_msec() - _session_start_msec) / 1000.0
 		if perf != null:
 			var extra := {}
+			extra["memory"] = {"peak_ram_mb": _peak_ram_mb, "peak_vram_mb": _peak_vram_mb}
+			extra["frame_hitch_events"] = _total_hitch_events
 			if _ping_samples > 0:
 				var ok_count: int = maxi(1, _ping_samples - _ping_failures)
 				extra["ping"] = {
@@ -738,5 +1116,6 @@ func shutdown() -> void:
 			"frames": Engine.get_process_frames(),
 			"freeze_dumps": _freeze_dump_counter,
 		})
+		_publish_last_known_state(true)
 		writer.flush(true, Time.get_ticks_msec(), 0, 0)
 		writer.shutdown()

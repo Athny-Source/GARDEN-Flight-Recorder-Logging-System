@@ -36,6 +36,7 @@ Components:
 | `system_probe.gd` | `SystemProbe` | One-shot PC specs collection (OS, CPU, memory, GPU, display, engine). |
 | `performance_tracker.gd` | `PerformanceTracker` | Frame-time accumulator, interval samples, histogram summary. |
 | `latency_probe.gd` | `LatencyProbe` | Background TCP-connect latency thread with queued results. |
+| `asset_auditor.gd` | `AssetAuditor` | On-demand mesh/audio integrity scan over the loaded tree. |
 
 Diagnostics mode gate: `GardenDiagnostics._ready()` returns early (no logger, no watchdog, no files, `_process` off) unless `_diagnostics_enabled()` is true. Order: `GARDEN_DIAGNOSTICS` env var (`0`/`false`/`off` disable, anything else enables), then `--garden-diagnostics` / `--no-garden-diagnostics` in engine or user args, then `default_enabled` (true in this standalone repo, false in the Garden Engine build so the launcher switch controls it). `is_enabled()` exposes the state.
 
@@ -49,6 +50,14 @@ user://diagnostic_logs/session_YYYY-MM-DD_HH-MM-SS/     (suffix _2, _3 on collis
 ├── performance.jsonl     FPS/performance sample per perf_sample_interval
 ├── performance_summary.json  end-of-session FPS stats, hitch counts, ping block
 ├── network.jsonl         latency probe results per target
+├── network_session.jsonl in-game network stats samples (host-driven)
+├── timings.jsonl         load/transition timings
+├── mods.json             active plugin list + plugins.txt hash
+├── markers.jsonl         game breadcrumb markers
+├── scripts.jsonl         script call timings
+├── streaming.jsonl       streaming backlog / cache miss samples
+├── assets.jsonl          asset audit results
+├── last_known_state.json last-breath marker (atomic rewrite)
 ├── npc_errors.jsonl      dedicated actor anomaly stream (created on first record)
 ├── ring_dumps/
 │   ├── dump_0001_143105.json     event or manual ring dump (60 entries)
@@ -82,6 +91,11 @@ Categories and levels in use:
 | `PERF` | WARN | `FRAME_HITCH` | `_process` delta over `frame_hitch_ms` |
 | `PERF` | INFO | `SESSION_SUMMARY` | end-of-session performance summary |
 | `NET` | WARN | `LATENCY_HIGH`, `LATENCY_FAILED` | latency probe result over `latency_warn_ms` or failed, with alert cooldown |
+| `PERF` | WARN | `SLOW_TIMING`, `MEMORY_HIGH` | load timing over `slow_load_ms`; RAM/VRAM over the configured thresholds |
+| `SCRIPT` | WARN | `SLOW_CALL` | script call at or above `slow_script_ms` |
+| `CELL` | INFO | `CELL_ENTER`, `CELL_EXIT` | cell change (auto from root meta or explicit `log_cell_enter`/`log_cell_exit`) |
+| `GAME` | INFO | `QUEST_STAGE`, `LOCATION`, `SAVE`, `LOAD`, `PLAYER_STATE` | game breadcrumbs via `mark()` wrappers |
+| `ASSET` | INFO / WARN | `AUDIT` | asset audit result (WARN when issues exist) |
 | `NPC_ERROR` | ERROR | `<editor_id>` | NPC audit |
 | `SNAPSHOT` | INFO | `AUTO`, `EVENT`, `MANUAL` | `trigger_snapshot` |
 
@@ -250,6 +264,27 @@ Results are queued under a mutex and drained on the main thread (`poll_results()
 
 Privacy: the probe only opens TCP connections to configured `{label, host, port}` targets and stores host, port, connect time and outcome. No payload is sent, nothing is uploaded. In the Garden Engine build the default targets can be replaced with the GAME server so the latency figures reflect the real session path.
 
+## 9c. Timings, mods, streaming, scripts, markers and asset audit
+
+- **Load/transition timings** (`log_timing`, `begin_timing`/`end_timing`): one `timings.jsonl` line `{"ts","frame","name","ms",...extras}`; `startup_to_first_frame` is logged automatically on the first `_process` tick. At or above `slow_load_ms` (2000 ms) a `PERF SLOW_TIMING` WARN is emitted, deduplicated per timing name.
+- **Mods** (`probe_plugins` / `record_plugins`): `SystemProbe.probe_plugins` reads `plugins.txt` (explicit path, then `GARDEN_PLUGINS_TXT`, then `user://plugins.txt`), strips `#` comments and `*` markers, and records `source`, `count`, ordered `plugins` and the file `sha256`. The info is embedded in `system_info.json.mods`, written to `mods.json` and logged as `SYSTEM MOD_LIST`. At startup the probe runs automatically; hosts with their own loader call `record_plugins`.
+- **Settings** (`system_info.json.settings`): runtime `max_fps`, `physics_ticks_per_second`, vsync mode, window mode plus selected project settings when present (rendering method, MSAA, screen-space AA, 3D scaling mode, default vsync, max FPS, physics ticks, call-stack tracking, `garden/lighting_tier`). Also `audio` (driver, mix rate, output latency ms, buses), `gpu.driver_info` (from `OS.get_video_adapter_driver_info()`), `display.dpi` and `cmdline_user_args`.
+- **Cells** (auto + explicit): every telemetry push compares root meta `current_cell` with the last known cell; a change logs `CELL_EXIT` (with `time_in_cell_s`) for the old cell and `CELL_ENTER` for the new one. Explicit `log_cell_enter(cell, load_ms)` also writes a `cell_load` timing and carries extras (for example `hlod_misses`).
+- **Streaming** (`log_streaming`): appends the host's sample plus `ts`/`frame` to `streaming.jsonl` (backlog, HLOD/texture/material misses, whatever the adapter reports).
+- **Script telemetry** (`log_script_call`): writes every call to `scripts.jsonl`; at or above `slow_script_ms` (50 ms) emits a `SCRIPT SLOW_CALL` WARN, deduplicated per script call name.
+- **Game markers** (`mark`, `log_quest_stage`, `log_location`, `log_save`, `log_load`, `log_player_state`): each writes a `markers.jsonl` line and a `GAME` event (code = kind.upper()).
+- **Asset audit** (`run_asset_audit`, also run on manual snapshots when `asset_audit_on_snapshot` is true): `AssetAuditor` scans `MeshInstance3D` nodes for `NULL_MESH` / `MISSING_MATERIAL` (first 50 issues by path, full count) and counts audio players / playing / missing stream. Result goes to `assets.jsonl` plus an `ASSET AUDIT` event (WARN when issues exist). Tree-wide scan cost is why it is manual-only.
+- **Network session stats** (`log_network_stats`): host-driven samples (bytes, packets, loss %, jitter, RTT, peers) go to `network_session.jsonl`; the latest sample is cached in `_network_stats` and attached to snapshot state as `network`.
+- **Audio state** (snapshots): counts of `AudioStreamPlayer` / `2D` / `3D` nodes, playing count and missing-stream count, attached as `audio` when `collect_audio_in_state` is true.
+
+## 9d. Last-breath marker and memory alerts
+
+`_publish_last_known_state(clean_exit)` writes `last_known_state.json` atomically (temp file + rename on the writer thread) every `lastbreath_interval` (2 s) and at clean shutdown (`clean_exit: true`). Contents: timestamp, session dir, uptime, frame, FPS, frame time, cell, player position, last emitted event (cat/code/ts), last input breadcrumb, nearby NPC counts, latest ping, headless flag. A watchdog freeze writes the same file from the watchdog thread using only ring data, with `frozen: true`, `freeze_ms`, `freeze_dump` and the last ring entry, so a stalled or crashed game leaves a readable marker.
+
+Memory: `_flush_perf_sample` adds `memory_static_mb`, `peak_ram_mb`, `peak_vram_mb` to each sample; `_check_memory_alerts` emits `PERF MEMORY_HIGH` (WARN, cooldown `memory_alert_cooldown`) when `memory_warn_ram_mb` (default 8192) or `memory_warn_vram_mb` (0 = off) is reached. The summary carries `memory` peaks and `frame_hitch_events`.
+
+Input breadcrumbs: `_input` records key, mouse-button and joypad-button presses as `"Key:<name>"`, `"Mouse:<n>"`, `"Pad:<n>"` with a timestamp into a capped array (`input_history_size`, default 32). It never records text, clipboard or cursor position. The array is attached to snapshots as `recent_input` and the last item is in the last-breath marker.
+
 ## 10. Shutdown order
 
 `_exit_tree()` calls `shutdown()` (idempotent):
@@ -291,14 +326,18 @@ Optional SQLite (WAL) extension: if 2+ hour sessions make JSONL awkward, add a w
 | FPS performance is logged periodically and summarised at exit | `test_performance_logging` (performance.jsonl samples with interval, frames, fps, hitch count and machine fields); `test_shutdown` (performance_summary.json keys, ping block, PERF SESSION_SUMMARY event) |
 | Internet latency is probed without blocking the main thread | `test_latency_probe` (local TCP listener measured ok, refused port reported failed, latest ping in ring telemetry, NET LATENCY_FAILED event) |
 | Diagnostics mode gate | Manual check: `GARDEN_DIAGNOSTICS=0` creates no session folder (0 files in session root) |
+| Load timings, cell enter/exit, streaming, scripts, markers, network session stats | `test_timings_and_cells` (startup timing, log/begin-end timing, SLOW_TIMING WARN, auto CELL_ENTER/EXIT + time_in_cell_s, explicit cell_load timing + extras), `test_streaming_scripts_markers` (streaming.jsonl, scripts.jsonl + SLOW_CALL, markers kinds + GAME events, network_session.jsonl) |
+| Mods, settings, audio, GPU driver info, DPI | `test_system_info` (settings/audio/driver_info/dpi/mods blocks), `test_plugins` (plugins.txt parsed, hash, mods.json, SYSTEM MOD_LIST) |
+| Last-breath marker, frozen marker, memory alert, 1% low per sample | `test_lastbreath_and_alerts` (clean_exit=false, updates over time, MEMORY_HIGH, sample fields), `test_hitch_and_freeze` (watchdog writes frozen marker with freeze_ms + freeze_dump), `test_shutdown` (clean_exit=true) |
+| Input breadcrumbs, audio state, asset audit, network in snapshot | `test_input_and_audio_on_snapshot` (Key:W + Mouse:1 in recent_input, audio counts, network rtt in state, ASSET AUDIT WARN flagging NullMeshProbe, last_input in marker) |
 
 ## 13. Verified runs
 
 Environment: Godot 4.8.stable.official.6b1d9928d, Nobara Linux, Vulkan Forward+, RTX 4070.
 
-- `tests/run_tests.sh --no-visual`: 60 passed, 0 failed.
-- Windowed `tests/screenshot_smoke.tscn` at 480x270: 5 auto JPGs (5664 bytes each) and one manual PNG with correct magic bytes, all paired state JSONs without `image_error`; `system_info.json` recorded `NVIDIA GeForce RTX 4070` (vulkan, forward_plus); `performance.jsonl` written.
-- Live sample at 480x270 on the RTX 4070: `fps_avg` 118.4, `fps_min` 24.3, `frame_time_max_ms` 41.08; latency probe measured 33.98 ms (cloudflare) and 33.82 ms (google).
+- `tests/run_tests.sh --no-visual`: 97 passed, 0 failed (two consecutive runs).
+- Windowed `tests/screenshot_smoke.tscn` at 480x270: 5 auto JPGs and one manual PNG with correct magic bytes, all paired state JSONs without `image_error`; `system_info.json` recorded `NVIDIA GeForce RTX 4070` (vulkan, forward_plus); `performance.jsonl` written; smoke passed twice.
+- Live sample at 480x270 on the RTX 4070: `fps_avg` 118.4, `fps_min` 24.3, `frame_time_max_ms` 41.08; latency probe measured 33.98 ms (cloudflare) and 33.82 ms (google); `system_info.json` carries settings, audio, `gpu.driver_info: ["i915", ""]` (Mesa probe on this run) and DPI 96.
 - Demo (`demo/demo.tscn`, `--quit-after 1400`): `events.jsonl` contains `SESSION_START`, `FRAME_HITCH`, `NPC_ERROR BrokenBot`, `NPC_ERROR FellBot`, `SNAPSHOT AUTO`, `SNAPSHOT EVENT`, `SESSION_END`; `npc_errors.jsonl` has both broken actors; exit code 0.
 - Gate check: `GARDEN_DIAGNOSTICS=0` produced 0 files under the session root.
 
@@ -314,3 +353,7 @@ Environment: Godot 4.8.stable.official.6b1d9928d, Nobara Linux, Vulkan Forward+,
 - `kernel` is only filled on Godot builds that expose `OS.get_kernel_version()`; otherwise it stays empty.
 - Latency is TCP connect time (1 ms polling resolution), not ICMP ping, so it reflects reachability and handshake latency to a real service port. Defaults are public DNS ports; point `latency_targets` at the GARDEN game server for gameplay-relevant numbers. Probes stop immediately on shutdown and are disabled when `enable_latency_probe` is false.
 - First frames after load can contain startup stalls; they are counted in `frame_time_worst_ms` and `hitches_over_*` and therefore lower `fps_min` / `fps_avg` on very short sessions. Use `performance.jsonl` intervals to separate load from gameplay.
+- The asset audit is a full-tree scan; it runs on manual snapshots and explicit calls only, never per frame, and caps the listed issues at 50 paths while still counting the total.
+- Streaming, script-call timing, cell load_ms, network session stats and game markers are host-driven: the standalone project has no game logic, so the G.A.R.D.E.N adapter calls `log_streaming`, `log_script_call`, `log_cell_enter(..., load_ms)`, `log_network_stats` and the `mark()` wrappers. The demo scene shows example calls.
+- `last_known_state.json` is meant for post-mortems; while the game runs its `clean_exit` is false and only a clean `shutdown()` sets it true. A frozen marker from the watchdog can be overwritten by the next normal 2 s update if the main thread recovers.
+- `cmdline_user_args` are recorded verbatim (they may contain a local path the launcher passed); `plugins.txt` and `mods.json` contain mod file names. Both are visible in the "Send diagnostics" bundle preview.

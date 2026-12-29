@@ -53,6 +53,16 @@ func _spawn_actors() -> void:
 	add_child(_make_npc("BrokenBot", "0x00010002", Vector3(5, 0, 0), false, false, "PatrolDemo"))
 	add_child(_make_npc("FellBot", "0x00010003", Vector3(2, -600, 0), true, true, "SandboxDemo"))
 
+	var audio := AudioStreamPlayer.new()
+	audio.name = "DemoRadio"
+	add_child(audio)
+
+	# Breadcrumb/timing API examples.
+	GardenDiagnostics.log_timing("demo_world_load", 1234.5, {"cell": "DemoCell"})
+	GardenDiagnostics.log_streaming({"backlog": 0, "hlod_misses": 0})
+	GardenDiagnostics.log_quest_stage("DemoQuest", 10)
+	GardenDiagnostics.log_script_call("demo_ai.update", 12.5)
+
 
 func _make_npc(editor_id: String, form_id: String, pos: Vector3, with_mesh: bool, with_material: bool, ai_package: String) -> Node3D:
 	var npc := Node3D.new()

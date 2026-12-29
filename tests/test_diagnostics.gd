@@ -26,14 +26,25 @@ func _ready() -> void:
 	GardenDiagnostics.perf_sample_interval = 0.2
 	GardenDiagnostics.latency_alert_cooldown = 0.0
 	GardenDiagnostics.latency_warn_ms = 200.0
+	GardenDiagnostics.lastbreath_interval = 0.2
+	GardenDiagnostics.slow_load_ms = 1000.0
+	GardenDiagnostics.slow_script_ms = 50.0
+	GardenDiagnostics.memory_warn_ram_mb = 1.0
+	GardenDiagnostics.memory_alert_cooldown = 0.0
+	GardenDiagnostics.input_history_size = 16
 
 	await _test_session_start()
 	await _test_system_info()
+	await _test_plugins()
 	await _test_deduplication()
 	await _test_ring_buffer()
 	await _test_snapshots_headless()
 	await _test_performance_logging()
 	await _test_latency_probe()
+	await _test_timings_and_cells()
+	await _test_streaming_scripts_markers()
+	await _test_lastbreath_and_alerts()
+	await _test_input_and_audio_on_snapshot()
 	await _test_npc_audit()
 	await _test_hitch_and_freeze()
 	await _test_shutdown()
@@ -77,12 +88,43 @@ func _test_system_info() -> void:
 	var gpu: Dictionary = info.get("gpu", {})
 	_check("gpu adapter and rendering driver recorded",
 		str(gpu.get("adapter_name", "")) != "" and str(gpu.get("rendering_driver", "")) != "", str(gpu))
+	_check("gpu driver_info recorded as an array", gpu.has("driver_info") and gpu.get("driver_info") is Array)
+	var settings: Dictionary = info.get("settings", {})
+	_check("settings captured (max_fps, vsync, project_settings)",
+		settings.has("max_fps") and settings.has("vsync_mode") and settings.has("project_settings")
+		and not settings.get("project_settings", {}).is_empty(), str(settings.keys()))
+	var audio: Dictionary = info.get("audio", {})
+	_check("audio system info captured", audio.has("driver") and audio.has("mix_rate") and audio.has("buses"), str(audio))
+	_check("mods block present and empty when no plugins.txt exists", info.has("mods") and info.get("mods", {}).has("plugins"))
+	_check("display dpi recorded", int(info.get("display", {}).get("dpi", -1)) >= 0)
 	var events := _parse_jsonl(_read_text(_session("events.jsonl")))
 	var start: Dictionary = {}
 	for e in events:
 		if e.get("code", "") == "SESSION_START":
 			start = e
 	_check("SESSION_START embeds the system snapshot", not start.get("data", {}).get("system", {}).is_empty())
+
+
+func _test_plugins() -> void:
+	var path := _session("plugins_test.txt")
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	f.store_string("# test load order\n*Fallout4.esm\nFallout4Unofficial.esp\n\n*MyTestMod.esp\n")
+	f.close()
+	var info: Dictionary = GardenDiagnostics.probe_plugins(path)
+	var plugins: Array = info.get("plugins", [])
+	_check("plugins.txt parsed: 3 entries, markers stripped",
+		int(info.get("count", 0)) == 3 and plugins == ["Fallout4.esm", "Fallout4Unofficial.esp", "MyTestMod.esp"], str(plugins))
+	_check("plugins.txt hash recorded", str(info.get("sha256", "")).length() == 64)
+	await _wait(0.3)
+	var mods := _parse_json(_read_text(_session("mods.json")))
+	_check("mods.json written", int(mods.get("count", 0)) == 3 and str(mods.get("source", "")) == path)
+	var events := _parse_jsonl(_read_text(_session("events.jsonl")))
+	var mod_event: Dictionary = {}
+	for e in events:
+		if e.get("cat", "") == "SYSTEM" and e.get("code", "") == "MOD_LIST":
+			mod_event = e
+	_check("SYSTEM MOD_LIST event logged with plugin names",
+		not mod_event.is_empty() and mod_event.get("data", {}).get("plugins", []).has("Fallout4.esm"))
 
 
 func _test_deduplication() -> void:
@@ -242,6 +284,210 @@ func _test_latency_probe() -> void:
 	server.stop()
 
 
+func _test_timings_and_cells() -> void:
+	await _wait(0.3)
+	var timings := _parse_jsonl(_read_text(_session("timings.jsonl")))
+	var startup_found := false
+	for t in timings:
+		if str(t.get("name", "")) == "startup_to_first_frame" and t.has("ms"):
+			startup_found = true
+	_check("startup_to_first_frame timing logged automatically", startup_found, str(timings))
+
+	GardenDiagnostics.log_timing("test_load", 123.45, {"cell": "TestZone"})
+	var start_ms: int = GardenDiagnostics.begin_timing("unit")
+	GardenDiagnostics.end_timing("begin_end_load", start_ms)
+	GardenDiagnostics.log_timing("slow_load_probe", 60000.0)
+	await _wait(0.35)
+	timings = _parse_jsonl(_read_text(_session("timings.jsonl")))
+	var load_found := false
+	var begin_end_found := false
+	for t in timings:
+		if str(t.get("name", "")) == "test_load":
+			load_found = absf(float(t.get("ms", 0.0)) - 123.45) < 0.01 and str(t.get("cell", "")) == "TestZone"
+		if str(t.get("name", "")) == "begin_end_load":
+			begin_end_found = true
+	_check("log_timing writes timings.jsonl with extras", load_found)
+	_check("begin_timing/end_timing writes a timing", begin_end_found)
+	var events := _parse_jsonl(_read_text(_session("events.jsonl")))
+	var slow_found := false
+	for e in events:
+		if e.get("cat", "") == "PERF" and e.get("code", "") == "SLOW_TIMING" and str(e.get("data", {}).get("name", "")) == "slow_load_probe":
+			slow_found = e.get("level", "") == "WARN"
+	_check("slow timing emits PERF SLOW_TIMING WARN", slow_found)
+
+	get_tree().root.set_meta("current_cell", "CellA")
+	await _wait(0.35)
+	events = _parse_jsonl(_read_text(_session("events.jsonl")))
+	var entered_a := false
+	for e in events:
+		if e.get("cat", "") == "CELL" and e.get("code", "") == "CELL_ENTER" and str(e.get("data", {}).get("cell", "")) == "CellA":
+			entered_a = true
+	_check("auto cell detection logs CELL_ENTER CellA", entered_a)
+
+	get_tree().root.set_meta("current_cell", "CellB")
+	await _wait(0.35)
+	events = _parse_jsonl(_read_text(_session("events.jsonl")))
+	var exited_a := false
+	var entered_b := false
+	for e in events:
+		if e.get("cat", "") == "CELL" and e.get("code", "") == "CELL_EXIT" and str(e.get("data", {}).get("cell", "")) == "CellA":
+			exited_a = e.get("data", {}).has("time_in_cell_s")
+		if e.get("cat", "") == "CELL" and e.get("code", "") == "CELL_ENTER" and str(e.get("data", {}).get("cell", "")) == "CellB":
+			entered_b = true
+	_check("cell change logs CELL_EXIT CellA with time_in_cell_s", exited_a)
+	_check("cell change logs CELL_ENTER CellB", entered_b)
+
+	GardenDiagnostics.log_cell_enter("CellC", 42.5, {"hlod_misses": 3})
+	await _wait(0.3)
+	timings = _parse_jsonl(_read_text(_session("timings.jsonl")))
+	var cell_load_found := false
+	for t in timings:
+		if str(t.get("name", "")) == "cell_load" and absf(float(t.get("ms", 0.0)) - 42.5) < 0.01 and str(t.get("cell", "")) == "CellC":
+			cell_load_found = true
+	_check("log_cell_enter with load_ms writes cell_load timing", cell_load_found)
+	events = _parse_jsonl(_read_text(_session("events.jsonl")))
+	var cell_c_payload: Dictionary = {}
+	for e in events:
+		if e.get("cat", "") == "CELL" and e.get("code", "") == "CELL_ENTER" and str(e.get("data", {}).get("cell", "")) == "CellC":
+			cell_c_payload = e.get("data", {})
+	_check("log_cell_enter carries load_ms and extras", float(cell_c_payload.get("load_ms", 0.0)) == 42.5 and int(cell_c_payload.get("hlod_misses", 0)) == 3)
+
+
+func _test_streaming_scripts_markers() -> void:
+	GardenDiagnostics.log_streaming({"backlog": 7, "hlod_misses": 2, "texture_misses": 1})
+	GardenDiagnostics.log_script_call("npc_ai.update", 12.0)
+	GardenDiagnostics.log_script_call("slow_script_probe", 80.0, {"script": "npc_ai.gd"})
+	GardenDiagnostics.log_quest_stage("MQ101", 20)
+	GardenDiagnostics.log_location("Sanctuary")
+	GardenDiagnostics.log_save("Save1")
+	GardenDiagnostics.log_load("Save1")
+	GardenDiagnostics.log_player_state("dead", {"cause": "unit_test"})
+	GardenDiagnostics.log_network_stats({
+		"bytes_sent": 1000, "bytes_received": 2000, "packets_sent": 30, "packets_received": 28,
+		"loss_pct": 0.5, "jitter_ms": 3.0, "rtt_ms": 45.0, "peers": 2,
+	})
+	await _wait(0.4)
+
+	var streaming := _parse_jsonl(_read_text(_session("streaming.jsonl")))
+	_check("streaming.jsonl records backlog and cache misses",
+		not streaming.is_empty() and int(streaming[0].get("backlog", -1)) == 7 and int(streaming[0].get("hlod_misses", -1)) == 2)
+
+	var scripts := _parse_jsonl(_read_text(_session("scripts.jsonl")))
+	_check("scripts.jsonl records script call timings", scripts.size() >= 2, "n=%d" % scripts.size())
+	var events := _parse_jsonl(_read_text(_session("events.jsonl")))
+	var slow_script := false
+	for e in events:
+		if e.get("cat", "") == "SCRIPT" and e.get("code", "") == "SLOW_CALL" and str(e.get("data", {}).get("name", "")) == "slow_script_probe":
+			slow_script = e.get("level", "") == "WARN" and str(e.get("data", {}).get("script", "")) == "npc_ai.gd"
+	_check("slow script call emits SCRIPT SLOW_CALL WARN", slow_script)
+
+	var markers := _parse_jsonl(_read_text(_session("markers.jsonl")))
+	var kinds: Array = []
+	for m in markers:
+		kinds.append(str(m.get("kind", "")))
+	var all_kinds := true
+	for kind in ["QUEST_STAGE", "LOCATION", "SAVE", "LOAD", "PLAYER_STATE"]:
+		if not kinds.has(kind):
+			all_kinds = false
+	_check("markers.jsonl holds quest/location/save/load/player_state breadcrumbs", all_kinds, str(kinds))
+	var game_events := 0
+	for e in events:
+		if e.get("cat", "") == "GAME":
+			game_events += 1
+	_check("game markers mirrored as GAME events", game_events >= 5, "n=%d" % game_events)
+
+	var net := _parse_jsonl(_read_text(_session("network_session.jsonl")))
+	_check("network_session.jsonl records session network stats",
+		not net.is_empty() and int(net[net.size() - 1].get("rtt_ms", -1)) == 45 and float(net[net.size() - 1].get("loss_pct", -1.0)) == 0.5)
+
+
+func _test_lastbreath_and_alerts() -> void:
+	await _wait(0.5)
+	var first := _parse_json(_read_text(_session("last_known_state.json")))
+	_check("last_known_state.json written", not first.is_empty())
+	_check("last-breath marker has clean_exit=false and context",
+		first.get("clean_exit", true) == false and first.has("last_event") and first.has("last_input") and first.has("cell"), str(first.keys()))
+	var frame1: int = int(first.get("frame", 0))
+	await _wait(0.5)
+	var second := _parse_json(_read_text(_session("last_known_state.json")))
+	_check("last-breath marker updates over time", int(second.get("frame", 0)) > frame1,
+		"frame %d -> %d" % [frame1, int(second.get("frame", 0))])
+
+	var events := _parse_jsonl(_read_text(_session("events.jsonl")))
+	var memory_alert := false
+	for e in events:
+		if e.get("cat", "") == "PERF" and e.get("code", "") == "MEMORY_HIGH" and e.get("level", "") == "WARN":
+			memory_alert = true
+	_check("MEMORY_HIGH alert fires over the RAM threshold", memory_alert)
+
+	var samples := _parse_jsonl(_read_text(_session("performance.jsonl")))
+	var ok := false
+	if not samples.is_empty():
+		var s: Dictionary = samples[samples.size() - 1]
+		ok = s.has("fps_1pct_low") and s.has("frame_time_p99_ms") and s.has("memory_static_mb") and s.has("peak_ram_mb")
+	_check("performance samples carry 1% low, p99, memory and peaks", ok, str(samples[samples.size() - 1].keys()) if not samples.is_empty() else "no sample")
+
+
+func _test_input_and_audio_on_snapshot() -> void:
+	var key := InputEventKey.new()
+	key.keycode = KEY_W
+	key.physical_keycode = KEY_W
+	key.pressed = true
+	GardenDiagnostics._input(key)
+	var mb := InputEventMouseButton.new()
+	mb.button_index = MOUSE_BUTTON_LEFT
+	mb.pressed = true
+	GardenDiagnostics._input(mb)
+
+	var audio_player := AudioStreamPlayer.new()
+	audio_player.name = "DiagAudioProbe"
+	add_child(audio_player)
+
+	var bad_mesh := MeshInstance3D.new()
+	bad_mesh.name = "NullMeshProbe"
+	add_child(bad_mesh)
+
+	GardenDiagnostics.trigger_snapshot("manual", true, "input test")
+	await _wait(0.6)
+
+	var snap_files := _list_files(_session("snapshots"))
+	snap_files.sort()
+	var manual_json := ""
+	for f in snap_files:
+		if f.begins_with("manual_") and f.ends_with(".json"):
+			manual_json = f
+	var state := _parse_json(_read_text(_session("snapshots").path_join(manual_json)))
+	var inputs: Array = state.get("recent_input", [])
+	var labels: Array = []
+	for i in inputs:
+		labels.append(str(i.get("input", "")))
+	_check("snapshot state carries recent_input key and mouse breadcrumbs",
+		labels.has("Key:W") and labels.has("Mouse:1"), str(labels))
+	var audio: Dictionary = state.get("audio", {})
+	_check("snapshot state carries audio block with player counts",
+		audio.has("players") and int(audio.get("players", 0)) >= 1 and audio.has("missing_stream") and audio.has("playing"), str(audio))
+	var network: Dictionary = state.get("network", {})
+	_check("snapshot state carries latest network stats", int(network.get("rtt_ms", -1)) == 45, str(network.keys()))
+
+	var assets := _parse_jsonl(_read_text(_session("assets.jsonl")))
+	var bad_found := false
+	if not assets.is_empty():
+		var issues: Array = assets[assets.size() - 1].get("mesh_issues", [])
+		for issue in issues:
+			if str(issue.get("path", "")).contains("NullMeshProbe") and str(issue.get("issue", "")) == "NULL_MESH":
+				bad_found = true
+	_check("asset audit flags the null-mesh probe node", bad_found)
+	var events := _parse_jsonl(_read_text(_session("events.jsonl")))
+	var audit_event := false
+	for e in events:
+		if e.get("cat", "") == "ASSET" and e.get("code", "") == "AUDIT" and e.get("level", "") == "WARN":
+			audit_event = true
+	_check("ASSET AUDIT WARN event logged", audit_event)
+	var last_state := _parse_json(_read_text(_session("last_known_state.json")))
+	_check("last-breath marker records the last input", str(last_state.get("last_input", {}).get("input", "")) == "Mouse:1",
+		str(last_state.get("last_input", {})))
+
+
 func _test_npc_audit() -> void:
 	var player := Node3D.new()
 	player.name = "TestPlayer"
@@ -305,6 +551,8 @@ func _test_hitch_and_freeze() -> void:
 	GardenDiagnostics.frame_hitch_ms = 100.0
 	GardenDiagnostics.watchdog.freeze_threshold_ms = 300
 	GardenDiagnostics.watchdog.poll_interval_ms = 50
+	# Keep the normal last-breath writer quiet so the watchdog's frozen marker is not overwritten.
+	GardenDiagnostics.lastbreath_interval = 1000.0
 	await _wait(0.1)
 
 	# Block the main thread past the freeze threshold.
@@ -341,6 +589,12 @@ func _test_hitch_and_freeze() -> void:
 			freeze_events += 1
 	_check("watchdog fired once for the single stall", freeze_events == 1, "count=%d" % freeze_events)
 
+	var marker := _parse_json(_read_text(_session("last_known_state.json")))
+	_check("watchdog writes a frozen last-breath marker",
+		marker.get("frozen", false) == true and int(marker.get("freeze_ms", 0)) >= 300 and str(marker.get("freeze_dump", "")) != "",
+		str(marker.keys()))
+	GardenDiagnostics.lastbreath_interval = 0.2
+
 
 func _test_shutdown() -> void:
 	GardenDiagnostics.shutdown()
@@ -360,10 +614,12 @@ func _test_shutdown() -> void:
 	var summary_keys_ok := true
 	for key in ["duration_s", "frames", "fps_avg", "fps_1pct_low", "fps_min", "frame_time_avg_ms",
 			"frame_time_p99_ms", "frame_time_worst_ms", "hitches_over_50ms", "hitches_over_250ms",
-			"hitches_over_1000ms", "ping"]:
+			"hitches_over_1000ms", "memory", "frame_hitch_events", "ping"]:
 		if not summary.has(key):
 			summary_keys_ok = false
-	_check("performance summary has session FPS stats and ping block", summary_keys_ok, str(summary.keys()))
+	_check("performance summary has session FPS stats, memory peaks and ping block", summary_keys_ok, str(summary.keys()))
+	var final_state := _parse_json(_read_text(_session("last_known_state.json")))
+	_check("shutdown writes final last-breath marker with clean_exit=true", final_state.get("clean_exit", false) == true, str(final_state.keys()))
 	_check("performance summary counted frames and tracked pings",
 		int(summary.get("frames", 0)) > 0 and int(summary.get("ping", {}).get("samples", 0)) > 0,
 		"frames=%s" % str(summary.get("frames", "missing")))
@@ -374,12 +630,14 @@ func _test_shutdown() -> void:
 	_check("PERF SESSION_SUMMARY event logged", summary_event)
 
 	var top_files := _list_files(_session_dir)
-	var expected := ["system_info.json", "performance.jsonl", "network.jsonl", "events.jsonl", "session.log"]
+	var expected := ["system_info.json", "performance.jsonl", "network.jsonl", "events.jsonl", "session.log",
+		"timings.jsonl", "mods.json", "markers.jsonl", "scripts.jsonl", "streaming.jsonl",
+		"network_session.jsonl", "assets.jsonl", "last_known_state.json"]
 	var files_ok := true
 	for f in expected:
 		if not top_files.has(f):
 			files_ok = false
-	_check("session holds system_info, performance, network and event streams", files_ok, str(top_files))
+	_check("session holds all diagnostic streams", files_ok, str(top_files))
 
 	_check("shutdown is idempotent", true)
 	GardenDiagnostics.shutdown()

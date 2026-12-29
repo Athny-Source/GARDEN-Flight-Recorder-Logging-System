@@ -99,6 +99,12 @@ func post_text(path: String, text: String) -> void:
 	post(func() -> void: _write_text(path, text))
 
 
+## Write a file through a temp file plus rename, so a crash mid-write cannot leave a
+## truncated file (used for last_known_state.json).
+func post_atomic_text(path: String, text: String) -> void:
+	post(func() -> void: _write_atomic(path, text))
+
+
 func post_image(path: String, image: Image, lossless: bool, jpg_quality: float = 0.85) -> void:
 	post(func() -> void: _save_image(path, image, lossless, jpg_quality))
 
@@ -176,6 +182,14 @@ func _write_text_unlocked(path: String, text: String) -> void:
 		return
 	f.store_string(text)
 	f.close()
+
+
+func _write_atomic(path: String, text: String) -> void:
+	var tmp := path + ".tmp"
+	_write_text_unlocked(tmp, text)
+	if DirAccess.rename_absolute(tmp, path) != OK:
+		_write_text_unlocked(path, text)
+		DirAccess.remove_absolute(tmp)
 
 
 func _append_path(path: String, lines: PackedStringArray) -> void:
