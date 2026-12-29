@@ -36,7 +36,6 @@ Components:
 | `system_probe.gd` | `SystemProbe` | One-shot PC specs collection (OS, CPU, memory, GPU, display, engine). |
 | `performance_tracker.gd` | `PerformanceTracker` | Frame-time accumulator, interval samples, histogram summary. |
 | `latency_probe.gd` | `LatencyProbe` | Background TCP-connect latency thread with queued results. |
-| `asset_auditor.gd` | `AssetAuditor` | On-demand mesh/audio integrity scan over the loaded tree. |
 
 Diagnostics mode gate: `GardenDiagnostics._ready()` returns early (no logger, no watchdog, no files, `_process` off) unless `_diagnostics_enabled()` is true. Order: `GARDEN_DIAGNOSTICS` env var (`0`/`false`/`off` disable, anything else enables), then `--garden-diagnostics` / `--no-garden-diagnostics` in engine or user args, then `default_enabled` (true in this standalone repo, false in the Garden Engine build so the launcher switch controls it). `is_enabled()` exposes the state.
 

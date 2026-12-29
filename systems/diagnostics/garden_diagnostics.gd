@@ -23,7 +23,7 @@ const NpcAuditorScript = preload("res://systems/diagnostics/npc_auditor.gd")
 const SystemProbeScript = preload("res://systems/diagnostics/system_probe.gd")
 const PerfTrackerScript = preload("res://systems/diagnostics/performance_tracker.gd")
 const LatencyProbeScript = preload("res://systems/diagnostics/latency_probe.gd")
-const AssetAuditorScript = preload("res://systems/diagnostics/asset_auditor.gd")
+const MAX_ASSET_ISSUES: int = 50
 
 # --- Configuration ---------------------------------------------------------
 @export var session_root: String = "user://diagnostic_logs"
@@ -1263,7 +1263,7 @@ func _run_asset_audit_chunked() -> void:
 			if issue != "":
 				result["issue_count"] = int(result["issue_count"]) + 1
 				var issues: Array = result["mesh_issues"]
-				if issues.size() < AssetAuditorScript.MAX_ISSUES:
+				if issues.size() < MAX_ASSET_ISSUES:
 					issues.append({"path": str(mi.get_path()), "issue": issue})
 		elif node is AudioStreamPlayer or node is AudioStreamPlayer2D or node is AudioStreamPlayer3D:
 			result["audio_players"] = int(result["audio_players"]) + 1

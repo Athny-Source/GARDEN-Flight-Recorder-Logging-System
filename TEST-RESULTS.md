@@ -104,3 +104,59 @@ In-game tests of the G.A.R.D.E.N: Flight Recorder & Logging System inside Garden
   the same scene-time point.
 - Test artifacts live in `/home/athny/.hermes/cache/scratch/gfr/garden_play/` (sessions,
   Godot logs, walk screenshots) and are not committed.
+
+## Overall performance impact
+
+With current defaults (20 s auto snapshots, event backoff, 2560 px snapshot cap):
+
+| Source | Cost | Share of a 5-minute session |
+| --- | --- | --- |
+| Autoload `_process` bookkeeping | 29 us avg / frame (824 us max on snapshot frames) | ~0.1 % |
+| Auto snapshots (~15 per 5 min) | ~50 ms GPU readback each | ~0.25 % |
+| Event snapshots (~12 per 5 min with backoff) | ~50 ms readback each | ~0.2 % |
+| Manual snapshot + chunked asset audit | ~0.1-0.2 % spread over frames | ~0.1 % |
+| Log serialization and disk writes | writer thread | ~0 % |
+
+**Estimated average FPS impact: roughly 0.5-1 % (under 1 %).** The cost is lumpy: each
+snapshot produces a single 20-70 ms frame hitch (1-2 dropped frames), roughly every 20 s
+for auto snapshots plus on hitch/error events and manual snapshots. Pre-fix builds were
+closer to 2-4 % in bad sessions (32.5 ms autoload spikes plus snapshot storms).
+Raising `auto_screenshot_interval` to 40-60 s, disabling auto snapshots, or lowering
+`snapshot_max_edge` to 1600 cuts the snapshot share to ~0.1-0.2 %, bringing total impact
+to ~0.2-0.3 % average at the cost of fewer periodic images.
+
+## Would the logs actually work for bug fixing?
+
+Yes for the kinds of bugs a player or tester hits, with two game-side hooks still needed
+for full coverage.
+
+Evidence from the in-game runs:
+
+- **Game errors and warnings reach the log.** C# `GD.PushWarning` calls (Bink fallback,
+  weapon attachment, vanilla sky) were captured through the native `Logger` hook with
+  source location and dedup summaries, alongside 38-59 engine warning groups per session.
+- **Stalls and freezes are recorded with evidence.** Every main-thread frame over the
+  hitch threshold logs `frame_time_ms` (wall clock, not clamped delta); the watchdog wrote
+  freeze markers and ring dumps for each 3 s+ freeze with the last 60 s of telemetry
+  (fps, frame time, player position, scene, NPC count) and a last-breath marker; a crash
+  leaves `last_known_state.json` with `clean_exit: false` (written atomically every 2 s).
+- **Real defects were found on the first runs:** 5 `NULL_MESH` doors and gate objects
+  (`Res01ModernPocketDoorR01/L01_0484CD/0484CF/0484D0`, `MQ101BabyRoomDoor_0484D1`,
+  `PrewarVaultElevatorREF_0CA85A_Fallout4_esm`) and 9-10 audio players with null streams,
+  reported by the chunked asset audit with node paths and without stalling the main thread.
+- **Screenshots carry state.** Each auto/event/manual snapshot pairs a 2560x1440 image
+  with player position, scene path, input breadcrumbs, audio counts, network stats, perf
+  numbers and nearby NPC data (when the `npcs` group is populated).
+- **The data is honest.** Wall-clock timing, separated capture wait vs readback, measured
+  self-overhead (`diag_overhead`, `diag_frame_avg_us`), no placeholder values, and
+  `GARDEN_DIAGNOSTICS=0` writes nothing.
+
+Still needed from the game for full NPC/crash coverage:
+
+- Add spawned actors to the `npcs` group and the player to `player` (currently the prewar
+  scene has neither, so `npc_errors.jsonl` is not written and `nearby_npcs` is empty).
+- Set `get_tree().root.set_meta("current_cell", ...)` (currently `cell` is `UNKNOWN`;
+  `scene` carries `res://scenes/play/sanctuary_prewar.tscn` as a fallback).
+- Native C++ crashes outside the managed runtime cannot be caught in-process; the
+  last-breath marker and freeze dumps cover script/C#/main-thread hangs and clean-exit
+  detection, not segfaults in the renderer.

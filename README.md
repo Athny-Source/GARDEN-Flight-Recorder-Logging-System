@@ -41,9 +41,8 @@ Status: implemented and verified with the headless acceptance suite and a window
 | `systems/diagnostics/system_probe.gd` | PC specs collector (OS, CPU, RAM, GPU, display, engine). |
 | `systems/diagnostics/performance_tracker.gd` | Frame-time accumulator, FPS interval samples, histogram-based 1% low summary. |
 | `systems/diagnostics/latency_probe.gd` | Background TCP-connect latency probe with configurable targets. |
-| `systems/diagnostics/asset_auditor.gd` | On-demand mesh/audio integrity scan for `assets.jsonl`. |
 | `demo/` | Manual demo scene: fake player, healthy actor and two broken actors, F10 support. |
-| `tests/test_diagnostics.gd` | 106-check headless acceptance suite (session start, system info, plugins, dedup, ring, snapshots, performance, latency, timings/cells, streaming/scripts/markers, last-breath/memory alerts, input/audio/asset audit, NPC audit, hitch, freeze, shutdown). |
+| `tests/test_diagnostics.gd` | 114-check headless acceptance suite (session start, system info, plugins, dedup, ring, snapshots, performance, latency, timings/cells, streaming/scripts/markers, last-breath/memory alerts, input/audio/asset audit, NPC audit, hitch, freeze, shutdown). |
 | `tests/screenshot_smoke.gd` | Windowed smoke test: real JPG and PNG files plus paired state JSON, real GPU adapter, performance sample. |
 | `tests/run_tests.sh` | Runs import, headless suite, and the windowed smoke test when a display exists. |
 | `docs/design.md` | Architecture, threading model, data schemas, integration checklist, acceptance matrix, limits. |
