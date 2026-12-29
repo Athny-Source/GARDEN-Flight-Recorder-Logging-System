@@ -57,6 +57,8 @@ static func plugin_candidates() -> Array:
 	elif os_name == "Linux":
 		var home: String = OS.get_environment("HOME")
 		if home != "":
+			# Garden Engine's Linux FO4 data root (GameLoader looks here first).
+			out.append(home.path_join(".local/share/Fallout4/plugins.txt"))
 			out.append(home.path_join(".local/share/Steam/steamapps/compatdata/377160/pfx/drive_c/users/steamuser/AppData/Local/Fallout4/plugins.txt"))
 		var compat: String = OS.get_environment("STEAM_COMPAT_DATA_PATH").replace("\\", "/")
 		if compat != "":
@@ -194,6 +196,9 @@ static func _display_info() -> Dictionary:
 		current_screen = 0
 	var screen_size: Vector2i = DisplayServer.screen_get_size(current_screen)
 	var window_size: Vector2i = DisplayServer.window_get_size()
+	var refresh_rate: float = DisplayServer.screen_get_refresh_rate(current_screen)
+	if refresh_rate < 0.0:
+		refresh_rate = 0.0
 	var info := {
 		"server": DisplayServer.get_name(),
 		"screen_count": DisplayServer.get_screen_count(),
@@ -203,7 +208,7 @@ static func _display_info() -> Dictionary:
 		"window_width": window_size.x,
 		"window_height": window_size.y,
 		"dpi": DisplayServer.screen_get_dpi(current_screen),
-		"refresh_rate": snappedf(DisplayServer.screen_get_refresh_rate(current_screen), 0.1),
+		"refresh_rate": snappedf(refresh_rate, 0.1),
 		"scale": 1.0,
 	}
 	if DisplayServer.has_method("screen_get_scale"):

@@ -155,9 +155,9 @@ A telemetry entry is pushed every `ring_interval` (1 s) with: `ts`, `frame`, `fp
 ### Cross-platform notes
 
 - `SystemProbe.normalize_dir_path` runs on `session_root` at startup: strips quotes, converts `\` to `/`, removes trailing separators except `user://` and `C:/`, and falls back to `user://diagnostic_logs` when empty.
-- `SystemProbe.plugin_candidates()` returns per-platform plugins.txt locations: on Windows `%LOCALAPPDATA%\Fallout4\plugins.txt` then `%USERPROFILE%\Documents\My Games\Fallout4\plugins.txt`; on Linux the Steam Proton `compatdata/377160` path then `STEAM_COMPAT_DATA_PATH`; finally `user://plugins.txt`. `probe_plugins` strips a UTF-8 BOM and handles CRLF via `strip_edges` per line.
+- `SystemProbe.plugin_candidates()` returns per-platform plugins.txt locations: on Windows `%LOCALAPPDATA%\Fallout4\plugins.txt` then `%USERPROFILE%\Documents\My Games\Fallout4\plugins.txt`; on Linux Garden Engine's data root `~/.local/share/Fallout4/plugins.txt`, the Steam Proton `compatdata/377160` path, then `STEAM_COMPAT_DATA_PATH`; finally `user://plugins.txt`. `probe_plugins` strips a UTF-8 BOM and handles CRLF via `strip_edges` per line.
 - `_write_atomic_locked` (last-breath marker, both via the worker and the watchdog) retries a failed rename after removing the target (Windows can refuse to rename over a locked file) and falls back to a direct write.
-- Snapshot downsizing: `snapshot_max_edge` (0 = off) resizes a copy of the image on the writer thread before encoding (bilinear, aspect preserved). The GPU readback stays at window resolution; the setting controls file size and encode time.
+- Snapshot capture: `snapshot_max_edge` (default 2560; 0 = full) uses a small `SubViewport` mirror when the rendered frame is larger, so only the capped render target is read back; the writer applies the same cap before encoding as a safety net (bilinear, aspect preserved). `display.refresh_rate` reports 0.0 when the OS does not expose it (headless/unknown).
 
 ### system_info.json
 
@@ -246,7 +246,7 @@ Key: engine errors use `file:line|msg` (the Logger fills file/line for runtime e
 | `event` | new unique engine error, frame hitch, NPC audit failure; cooldown `event_snapshot_cooldown` (5 s) | JPG 0.85 | yes | yes |
 | `manual` | F10 (`diag_snapshot`) or `trigger_snapshot("manual", true)` | lossless PNG | yes | yes |
 
-Flow: state JSON is collected synchronously (performance monitors, player position, cell, fresh NPC scan), then the coroutine awaits `RenderingServer.frame_post_draw`, grabs `get_viewport().get_texture().get_image()`, posts the image task, posts the state JSON task and logs the `SNAPSHOT` event. In headless mode the await is skipped, `image_error` is recorded in the state JSON and the event payload, and no image is written.
+Flow: state JSON is collected synchronously (performance monitors, player position, cell, fresh NPC scan), then the coroutine awaits `RenderingServer.frame_post_draw`. If the rendered frame's longest edge is larger than `snapshot_max_edge` (2560 by default), the frame texture is drawn into a lazily created, otherwise-disabled `SubViewport` (texture rect, stretch scale, linear filter) sized to the capped edge and only that small render target is read back (`_capture_downscaled`, UPDATE_ONCE, two post-draw waits). This avoids a full-resolution GPU-to-CPU copy on 4K/high-DPI windows. Otherwise, or when the downscaled capture yields nothing, `get_viewport().get_texture().get_image()` is used directly (full resolution; `snapshot_max_edge = 0` forces this path). The resulting image size is recorded as `image_size` in the state JSON and the image is posted to the writer together with the state JSON task and the `SNAPSHOT` event. The writer still applies the same max edge before encoding as a safety net. In headless mode the await is skipped, `image_error` is recorded in the state JSON and the event payload, and no image is written.
 
 ## 8. NPC scanner and auditor
 
@@ -345,6 +345,7 @@ Optional SQLite (WAL) extension: if 2+ hour sessions make JSONL awkward, add a w
 | Mods, settings, audio, GPU driver info, DPI | `test_system_info` (settings/audio/driver_info/dpi/mods blocks), `test_plugins` (plugins.txt parsed, hash, mods.json, SYSTEM MOD_LIST) |
 | Last-breath marker, frozen marker, memory alert, 1% low per sample | `test_lastbreath_and_alerts` (clean_exit=false, updates over time, MEMORY_HIGH, sample fields), `test_hitch_and_freeze` (watchdog writes frozen marker with freeze_ms + freeze_dump), `test_shutdown` (clean_exit=true) |
 | Input breadcrumbs, audio state, asset audit, network in snapshot | `test_input_and_audio_on_snapshot` (Key:W + Mouse:1 in recent_input, audio counts, network rtt in state, ASSET AUDIT WARN flagging NullMeshProbe, last_input in marker) |
+| 4K / high-DPI snapshot readback stays capped | `screenshot_smoke` (full-res PNG matches viewport size; `snapshot_max_edge = 128` produces a 128x72 PNG via the SubViewport path; auto JPGs capped; `image_size` recorded in state); Garden Engine windowed run produced 2560x1440 JPGs at display scale 2.0 |
 
 ## 13. Verified runs
 
@@ -355,6 +356,14 @@ Environment: Godot 4.8.stable.official.6b1d9928d, Nobara Linux, Vulkan Forward+,
 - Live sample at 480x270 on the RTX 4070: `fps_avg` 118.4, `fps_min` 24.3, `frame_time_max_ms` 41.08; latency probe measured 33.98 ms (cloudflare) and 33.82 ms (google); `system_info.json` carries settings, audio, `gpu.driver_info: ["i915", ""]` (Mesa probe on this run) and DPI 96.
 - Demo (`demo/demo.tscn`, `--quit-after 1400`): `events.jsonl` contains `SESSION_START`, `FRAME_HITCH`, `NPC_ERROR BrokenBot`, `NPC_ERROR FellBot`, `SNAPSHOT AUTO`, `SNAPSHOT EVENT`, `SESSION_END`; `npc_errors.jsonl` has both broken actors; exit code 0.
 - Gate check: `GARDEN_DIAGNOSTICS=0` produced 0 files under the session root.
+
+### Garden Engine (Godot 4.9 dev fork, installed runtime, C# game project)
+
+The autoload was added to the installed runtime's `project.godot` alongside the game's C# autoloads for the test and removed afterwards. The engine refuses direct launches outside the launcher unless headless or `GARDEN_UNGATED_RUN=1` (its documented packaged/CI exemption).
+
+- Headless `--quit-after 300`: complete session (`events.jsonl`, `performance_summary.json`, `last_known_state.json`, `timings.jsonl`, `network.jsonl`). Captured `ENGINE_WARN` from a C# `GD.PushWarning` (MainMenu Bink fallback) through the native Logger hook, `PERF SLOW_TIMING` for `startup_to_first_frame` 2821 ms, 300 frames, ping 22 to 24 ms, `clean_exit: true`, exit 0, no GDScript errors.
+- Windowed `--quit-after 1200` (1152x648 window, display scale 2.0, DPI 52, refresh 119.9, RTX 4070, driver_info `["nvidia", "620.85.02"]`): 4 `ENGINE_WARN` captured, `PERF FRAME_HITCH`, `SNAPSHOT EVENT` and `SNAPSHOT AUTO` both 2560x1440 JPGs (76 KB) via the SubViewport downscale path (display scale 2 made the frame larger than the cap), audio state (3 players, 1 playing), performance summary: 1199 frames, avg 117.5 FPS, 1% low 71.4, min 15.6, avg frame 8.51 ms, p99 14.0 ms, worst 63.9 ms, 2 hitches over 50 ms (1 event), peak 831 MB RAM / 1122 MB VRAM, ping avg 30.2 ms, `clean_exit: true`, exit 0.
+- The run surfaced one real gap: Garden's GameLoader looks for `~/.local/share/Fallout4/plugins.txt`, which the Linux candidate list did not include. Added as the first Linux candidate.
 
 ## 14. Limits and notes
 

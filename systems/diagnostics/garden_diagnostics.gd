@@ -76,9 +76,11 @@ const AssetAuditorScript = preload("res://systems/diagnostics/asset_auditor.gd")
 @export var input_history_size: int = 32
 @export var asset_audit_on_snapshot: bool = true
 @export var collect_audio_in_state: bool = true
-# 0 = save snapshots at full window resolution. Set e.g. 2560 on 4K/high-DPI setups to
-# cap snapshot size and encode time; scaling runs on the worker thread.
-@export var snapshot_max_edge: int = 0
+# Snapshots are captured at up to this longest edge. When the window is larger, the frame
+# is drawn into a small SubViewport and only that image is read back, so 4K/high-DPI
+# windows do not pay a full-resolution GPU-to-CPU copy. 0 = full window resolution
+# (direct readback).
+@export var snapshot_max_edge: int = 2560
 
 # --- Runtime ---------------------------------------------------------------
 var session_dir: String = ""
@@ -112,6 +114,8 @@ var _last_npc_infos: Array = []
 var _last_npc_scan_msec: int = -1000000
 var _audio_state_cache: Dictionary = {}
 var _audio_state_msec: int = -1000000
+var _snapshot_viewport: SubViewport = null
+var _snapshot_rect: TextureRect = null
 var _peak_ram_mb: float = 0.0
 var _peak_vram_mb: float = 0.0
 var _last_memory_alert_msec: int = -1000000
@@ -460,10 +464,19 @@ func trigger_snapshot(tag: String, lossless: bool = false, reason: String = "") 
 		var img: Image = null
 		var vp := get_viewport()
 		if vp != null and vp.get_texture() != null:
-			img = vp.get_texture().get_image()
+			var tex_size: Vector2i = vp.get_texture().get_size()
+			var longest: int = maxi(tex_size.x, tex_size.y)
+			if snapshot_max_edge > 0 and longest > snapshot_max_edge:
+				img = await _capture_downscaled(vp, snapshot_max_edge)
+				if _shutting_down or not is_inside_tree():
+					return
+			if img == null or img.is_empty():
+				# Fallback to the direct full-resolution readback.
+				img = vp.get_texture().get_image()
 		if img == null or img.is_empty():
 			image_error = "viewport image unavailable"
 		else:
+			state["image_size"] = [img.get_width(), img.get_height()]
 			writer.post_image(image_path, img, lossless, snapshot_jpg_quality, snapshot_max_edge)
 
 	if image_error != "":
@@ -485,6 +498,66 @@ func trigger_snapshot(tag: String, lossless: bool = false, reason: String = "") 
 		"reason": reason,
 		"npc_count": state["nearby_npcs"].size(),
 	})
+
+
+## Downscaled capture without a full-resolution readback: the main viewport texture is
+## drawn into a small SubViewport sized to the capped edge and only that image is read
+## back. The SubViewport is created lazily, disabled between captures and removed with
+## the autoload. Falls back to null if anything is unavailable.
+func _capture_downscaled(main_vp: Viewport, max_edge: int) -> Image:
+	var tex_size: Vector2i = main_vp.get_texture().get_size()
+	if tex_size.x <= 0 or tex_size.y <= 0:
+		return null
+	var longest: int = maxi(tex_size.x, tex_size.y)
+	if longest <= max_edge:
+		return null
+	var factor: float = float(max_edge) / float(longest)
+	var nw: int = maxi(1, int(round(tex_size.x * factor)))
+	var nh: int = maxi(1, int(round(tex_size.y * factor)))
+
+	var sub := _get_snapshot_viewport()
+	if sub == null or _snapshot_rect == null:
+		return null
+	sub.size = Vector2i(nw, nh)
+	_snapshot_rect.position = Vector2.ZERO
+	_snapshot_rect.size = Vector2(nw, nh)
+	_snapshot_rect.texture = main_vp.get_texture()
+	sub.render_target_update_mode = SubViewport.UPDATE_ONCE
+
+	# UPDATE_ONCE draws on the next rendered frame; wait two post-draw signals so the
+	# SubViewport texture is guaranteed to hold the fresh frame.
+	await RenderingServer.frame_post_draw
+	await RenderingServer.frame_post_draw
+	if not is_instance_valid(sub):
+		return null
+	var img: Image = null
+	if sub.get_texture() != null:
+		img = sub.get_texture().get_image()
+	sub.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	return img
+
+
+func _get_snapshot_viewport() -> SubViewport:
+	if _snapshot_viewport != null and is_instance_valid(_snapshot_viewport):
+		return _snapshot_viewport
+	var sub := SubViewport.new()
+	sub.name = "DiagSnapshotViewport"
+	sub.disable_3d = true
+	sub.transparent_bg = false
+	sub.gui_disable_input = true
+	sub.handle_input_locally = false
+	sub.render_target_clear_mode = SubViewport.CLEAR_MODE_ALWAYS
+	sub.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	_snapshot_rect = TextureRect.new()
+	_snapshot_rect.name = "Capture"
+	_snapshot_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_snapshot_rect.stretch_mode = TextureRect.STRETCH_SCALE
+	_snapshot_rect.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
+	_snapshot_rect.position = Vector2.ZERO
+	sub.add_child(_snapshot_rect)
+	add_child(sub)
+	_snapshot_viewport = sub
+	return sub
 
 
 func _write_ring_dump(trigger: String) -> String:

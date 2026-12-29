@@ -114,7 +114,7 @@ All knobs are exported on the `GardenDiagnostics` node (editable in the inspecto
 | `memory_alert_cooldown` | 60.0 | Minimum seconds between memory alerts. |
 | `input_history_size` | 32 | Input breadcrumbs kept in RAM (key/button names only). |
 | `asset_audit_on_snapshot` | true | Run the tree-wide asset audit on manual snapshots. |
-| `snapshot_max_edge` | 0 | 0 = full window resolution. Set e.g. 2560 on 4K/high-DPI displays to cap snapshot size (aspect-preserving downscale runs on the writer thread). |
+| `snapshot_max_edge` | 2560 | Longest edge of saved snapshots. When the window frame is bigger, the frame is drawn into a small SubViewport and only that image is read back (no full-resolution GPU-to-CPU copy); 0 = full window resolution via direct readback. |
 
 ## Host API for engine hooks
 
@@ -147,7 +147,9 @@ godot --path . --resolution 480x270 res://tests/screenshot_smoke.tscn
 godot --path . --quit-after 1400   # manual demo scene
 ```
 
-Verified output on Godot 4.8 stable: headless suite 106 passed, 0 failed (two consecutive runs); windowed smoke test all checks passed twice (real JPG/PNG snapshots paired with state JSON, real NVIDIA adapter in `system_info.json`, `performance.jsonl` written); demo run recorded `NPC_ERROR` for both broken actors, `FRAME_HITCH`, `SNAPSHOT AUTO/EVENT` and a clean `SESSION_END` with exit code 0. Gate check: `GARDEN_DIAGNOSTICS=0` creates no session folder.
+Verified output on Godot 4.8 stable: headless suite 106 passed, 0 failed (two consecutive runs); windowed smoke test all checks passed twice (real JPG/PNG snapshots paired with state JSON, real NVIDIA adapter in `system_info.json`, `performance.jsonl` written, full-res and SubViewport downscaled captures checked by dimensions); demo run recorded `NPC_ERROR` for both broken actors, `FRAME_HITCH`, `SNAPSHOT AUTO/EVENT` and a clean `SESSION_END` with exit code 0. Gate check: `GARDEN_DIAGNOSTICS=0` creates no session folder.
+
+Garden Engine run (Godot 4.9 dev fork, installed runtime, autoload added to the C# game project): headless 300-frame run and windowed 1200-frame run (1152x648 window, display scale 2.0, RTX 4070). Windowed session captured `ENGINE_WARN` through the native Logger hook, `PERF FRAME_HITCH`, auto and event snapshots downscaled to 2560x1440 through the SubViewport path, performance summary (1199 frames, avg 117.5 FPS, 1% low 71.4, worst frame 63.9 ms, 2 hitches over 50 ms, peak 831 MB RAM / 1122 MB VRAM), ping 30.2 ms, `clean_exit: true` and exit code 0, with no GDScript errors from the diagnostics scripts.
 
 ## Proposed: Diagnostics mode (launcher)
 
@@ -180,10 +182,10 @@ The intended use is a **Diagnostics mode** switch in the GARDEN launcher. Off by
 - Everything uses platform-neutral Godot APIs (FileAccess/DirAccess, DisplayServer, OS, StreamPeerTCP, Thread). No shell calls, no platform-specific binaries.
 - **Paths**: `session_root` and `GARDEN_DIAG_SESSION_ROOT` are normalised (`\` to `/`, quotes stripped, trailing separators removed, drive roots and `user://` preserved). On Windows the default resolves to `%APPDATA%\Godot\app_userdata\<project>\diagnostic_logs\` or wherever the launcher points `GARDEN_DIAG_SESSION_ROOT`.
 - **Atomic marker writes**: temp file + rename; if Windows refuses the rename (existing/locked target), the target is removed and the rename retried once, then a direct write is used. Temp files are cleaned up.
-- **plugins.txt lookup**: explicit path, then `GARDEN_PLUGINS_TXT`, then platform candidates: Windows `%LOCALAPPDATA%\Fallout4\plugins.txt` and `%USERPROFILE%\Documents\My Games\Fallout4\plugins.txt`; Linux the Steam Proton `compatdata/377160` path and `STEAM_COMPAT_DATA_PATH`; then `user://plugins.txt`. UTF-8 BOM and CRLF line endings are handled.
-- **Displays**: `system_info.json.display` records server, monitor count, current monitor, monitor size, window size, DPI, refresh rate and scale (when the OS reports them), so multi-monitor and high-DPI setups are identifiable.
-- **Resolutions**: snapshots work at any window size. On 4K/high-DPI windows set `snapshot_max_edge` (for example 2560) to cap the saved image; scaling and encoding run off the main thread.
-- **Verified on**: Linux (Nobara, Godot 4.8, Vulkan, RTX 4070). The Windows code paths (path normalisation, plugins.txt candidates, rename fallback, BOM/CRLF parsing) are implemented and unit-tested in platform-neutral form, but the project has not been run on a Windows machine yet.
+- **plugins.txt lookup**: explicit path, then `GARDEN_PLUGINS_TXT`, then platform candidates: Windows `%LOCALAPPDATA%\Fallout4\plugins.txt` and `%USERPROFILE%\Documents\My Games\Fallout4\plugins.txt`; Linux Garden Engine data root `~/.local/share/Fallout4/plugins.txt`, the Steam Proton `compatdata/377160` path and `STEAM_COMPAT_DATA_PATH`; then `user://plugins.txt`. UTF-8 BOM and CRLF line endings are handled.
+- **Displays**: `system_info.json.display` records server, monitor count, current monitor, monitor size, window size, DPI, refresh rate (0.0 when the OS does not report it) and scale (when the OS reports it), so multi-monitor and high-DPI setups are identifiable.
+- **Resolutions / 4K**: `snapshot_max_edge` defaults to 2560. When the rendered frame is larger, the frame is drawn into a small SubViewport and only the capped image is read back, so 4K and high-DPI windows do not pay a full-resolution GPU-to-CPU copy on the main thread. Set 0 for full-resolution snapshots.
+- **Verified on**: Linux (Nobara, Godot 4.8, Vulkan, RTX 4070) and inside Garden Engine (Godot 4.9 dev fork, installed runtime, C# project): headless 300-frame run and windowed 1200-frame run both wrote complete sessions. The Windows code paths (path normalisation, plugins.txt candidates, rename fallback, BOM/CRLF parsing) are implemented and unit-tested in platform-neutral form, but the project has not been run on a Windows machine yet.
 
 ## Notes and limits
 

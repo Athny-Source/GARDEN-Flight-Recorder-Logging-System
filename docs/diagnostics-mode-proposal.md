@@ -65,8 +65,9 @@ Zip the `session_YYYY-MM-DD_HH-MM-SS` folder. `events.jsonl` and the ring dumps 
 ## Verification done in this repo
 
 - Headless acceptance suite: 106 checks pass across two consecutive runs, covering session lifecycle, system info (settings, audio, GPU driver info, DPI), plugins.txt probing, error dedup, ring buffer, snapshots, performance samples and summary (1% low, peaks, memory alert), latency probe (local TCP listener success plus refused port failure), load timings and cell enter/exit, streaming/script/marker streams, last-breath marker updates and frozen marker, input/audio/asset audit in snapshots, NPC audit, frame hitch, freeze watchdog and clean shutdown.
-- Windowed smoke test: real NVIDIA adapter recorded in `system_info.json`, real JPG/PNG snapshots, `performance.jsonl` written.
+- Windowed smoke test: real NVIDIA adapter recorded in `system_info.json`, real JPG/PNG snapshots (including the SubViewport downscale path checked by dimensions), `performance.jsonl` written.
 - Live sample on the dev machine: RTX 4070, i7-14700K, 28 logical cores, 64 GB RAM, ping 33.98 ms to Cloudflare and 33.82 ms to Google at the time of the test.
+- Garden Engine run (Godot 4.9 dev fork, installed runtime, C# game project, autoload added for the test and removed afterwards): headless and windowed sessions completed with exit 0 and no GDScript errors. The windowed run captured C# `PushWarning` lines through the native Logger hook, frame hitches, 2560x1440 snapshots from a display-scale 2.0 window (SubViewport downscale path), FPS summary, audio and ping data, and `clean_exit: true`.
 - Gate check: `GARDEN_DIAGNOSTICS=0` produces no session folder.
 
 ## Not done yet (launcher side)
