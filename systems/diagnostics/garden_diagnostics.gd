@@ -24,6 +24,8 @@ const SystemProbeScript = preload("res://systems/diagnostics/system_probe.gd")
 const PerfTrackerScript = preload("res://systems/diagnostics/performance_tracker.gd")
 const LatencyProbeScript = preload("res://systems/diagnostics/latency_probe.gd")
 const MAX_ASSET_ISSUES: int = 50
+## Bumped whenever a field is added/renamed/removed in any emitted JSON/JSONL file.
+const SCHEMA_VERSION: int = 1
 
 # --- Configuration ---------------------------------------------------------
 @export var session_root: String = "user://diagnostic_logs"
@@ -57,8 +59,10 @@ const MAX_ASSET_ISSUES: int = 50
 # FPS performance logging.
 @export var perf_sample_interval: float = 5.0
 
-# Internet latency probe (TCP connect time). No data is uploaded; hosts are configurable.
-@export var enable_latency_probe: bool = true
+# Internet latency probe (TCP connect time). Off by default and opt-in: it opens outbound
+# connections, so point latency_targets at the game server (or whatever you actually want
+# to measure). The example targets below are public resolvers and only used when enabled.
+@export var enable_latency_probe: bool = false
 @export var latency_interval: float = 15.0
 @export var latency_timeout_ms: int = 1500
 @export var latency_warn_ms: float = 200.0
@@ -67,6 +71,12 @@ const MAX_ASSET_ISSUES: int = 50
 	{"label": "cloudflare", "host": "1.1.1.1", "port": 53},
 	{"label": "google", "host": "8.8.8.8", "port": 53},
 ]
+
+# Retention and privacy.
+@export var max_sessions: int = 5
+@export var max_total_session_mb: float = 256.0
+# User CLI arguments can contain account names or local paths; excluded unless enabled.
+@export var collect_cmdline_user_args: bool = false
 
 # Load/transition timing, mods list, last-breath marker, memory alerts, breadcrumbs.
 @export var plugins_txt_path: String = ""
@@ -151,6 +161,9 @@ var _audit_last_result: Dictionary = {}
 var _npc_error_recent: Dictionary = {}
 var _audio_scan_running: bool = false
 var _last_scene_cache: String = ""
+var _last_scene_change_msec: int = 0
+var _freeze_context: String = "runtime"
+var _snapshot_capture_hitches: int = 0
 var _last_cell_cache: String = ""
 var _cell_cache_msec: int = 0
 var _cap_wait_ms: float = 0.0
@@ -181,6 +194,7 @@ func _ready() -> void:
 
 	_session_start_msec = Time.get_ticks_msec()
 	_last_process_usec = _session_start_msec * 1000
+	_last_scene_change_msec = _session_start_msec
 	_init_session_dir()
 
 	writer = WriterScript.new(session_dir)
@@ -191,7 +205,7 @@ func _ready() -> void:
 	perf.hitch_ms = frame_hitch_ms
 	_setup_default_keybind()
 
-	var system_info: Dictionary = SystemProbeScript.collect(plugins_txt_path)
+	var system_info: Dictionary = SystemProbeScript.collect(plugins_txt_path, collect_cmdline_user_args, SCHEMA_VERSION)
 	writer.post_text(session_dir.path_join("system_info.json"), JSON.stringify(system_info, "	"))
 	if int(system_info.get("mods", {}).get("count", 0)) > 0:
 		_record_plugins(system_info.get("mods", {}))
@@ -284,6 +298,9 @@ func _process(_delta: float) -> void:
 	_frames_processed += 1
 	var now_ms: int = int(now_usec / 1000.0)
 
+	# Freeze classification: a main-thread stall within 10 s of session start or a scene
+	# change is reported as scene_load (expected during streaming), otherwise runtime.
+	_freeze_context = "scene_load" if (now_ms - _last_scene_change_msec < 10000 or _frames_processed < 30) else "runtime"
 	if watchdog != null:
 		watchdog.beat(now_ms)
 
@@ -310,18 +327,25 @@ func _process(_delta: float) -> void:
 		_perf_timer = 0.0
 		_flush_perf_sample()
 
-	# Frame hitch detection (skip the first few startup frames). Frames in which the
-	# diagnostics itself is capturing a snapshot are skipped here so a capture frame cannot
-	# trigger another event snapshot; the frame time still counts in performance.jsonl.
-	if not _snapshot_busy and _frames_processed > 5 and _frame_ms > frame_hitch_ms:
+	# Frame hitch detection (skip the first few startup frames). Frames where the
+	# diagnostics is capturing a snapshot are STILL recorded, tagged diag_snapshot=true, so
+	# the diagnostics' own cost stays visible; they just do not trigger another event
+	# snapshot (no self-amplifying spiral). Counters are exposed in the summary.
+	if _frames_processed > 5 and _frame_ms > frame_hitch_ms:
 		_total_hitch_events += 1
+		var on_snapshot_frame: bool = _snapshot_busy
+		if on_snapshot_frame:
+			_snapshot_capture_hitches += 1
 		var hitch_event := _make_event("PERF", "FRAME_HITCH", {
 			"frame_time_ms": snappedf(_frame_ms, 0.01),
 			"fps": Engine.get_frames_per_second(),
 			"suppressed_count": 0,
+			"diag_snapshot": on_snapshot_frame,
 		}, "WARN")
-		_emit_many(dedup.submit("FRAME_HITCH", hitch_event, now_ms, _dedup_window_ms()))
-		_maybe_event_snapshot("frame_hitch")
+		var dedup_key := "FRAME_HITCH_SNAPSHOT" if on_snapshot_frame else "FRAME_HITCH"
+		_emit_many(dedup.submit(dedup_key, hitch_event, now_ms, _dedup_window_ms()))
+		if not on_snapshot_frame:
+			_maybe_event_snapshot("frame_hitch")
 
 	# Maintenance work is throttled instead of run every frame: engine warning/error drain
 	# at 10 Hz, dedup expiry and buffered flush trigger at 4 Hz.
@@ -405,6 +429,7 @@ func _exit_tree() -> void:
 
 func _make_event(category: String, code: String, payload: Dictionary = {}, level: String = "INFO") -> Dictionary:
 	return {
+		"schema_version": SCHEMA_VERSION,
 		"ts": Time.get_datetime_string_from_system(),
 		"frame": Engine.get_process_frames(),
 		"level": level,
@@ -482,7 +507,7 @@ func _drain_engine_errors(now_ms: int) -> void:
 			"stack": e.get("stack", []),
 			"suppressed_count": 0,
 		}, level)
-		var key := "%s:%d|%s" % [str(e.get("file", "")), int(e.get("line", 0)), str(e.get("msg", ""))]
+		var key := "%s:%d|%s" % [str(e.get("file", "")), int(e.get("line", 0)), _normalize_message(str(e.get("msg", "")))]
 		var emitted: Array = dedup.submit(key, event, now_ms, window_ms)
 		_emit_many(emitted)
 		if level == "ERROR" and not emitted.is_empty():
@@ -665,6 +690,7 @@ func _write_ring_dump(trigger: String) -> String:
 	var stamp := Time.get_time_string_from_system().replace(":", "")
 	var rel := "ring_dumps/dump_%04d_%s.json" % [_dump_counter, stamp]
 	var dump := {
+		"schema_version": SCHEMA_VERSION,
 		"timestamp": Time.get_datetime_string_from_system(),
 		"trigger": trigger,
 		"entries": ring.snapshot(),
@@ -687,6 +713,7 @@ func _collect_full_state_dump(trigger: String, image_path: String, reason: Strin
 		else:
 			npcs = _scan_nearby_npcs()
 	var dump := {
+		"schema_version": SCHEMA_VERSION,
 		"timestamp": Time.get_datetime_string_from_system(),
 		"trigger": trigger,
 		"screenshot": image_path,
@@ -998,8 +1025,10 @@ func _on_main_thread_freeze(elapsed_ms: int) -> void:
 	var entries: Array = ring.snapshot() if ring != null else []
 	var dump_rel := "ring_dumps/freeze_%04d_%s.json" % [_freeze_dump_counter, stamp]
 	var dump := {
+		"schema_version": SCHEMA_VERSION,
 		"timestamp": Time.get_datetime_string_from_system(),
 		"trigger": "freeze",
+		"context": _freeze_context,
 		"freeze_ms": elapsed_ms,
 		"entries": entries,
 	}
@@ -1031,10 +1060,12 @@ func _on_main_thread_freeze(elapsed_ms: int) -> void:
 
 	# Last-breath marker for post-mortems, built from thread-safe values only.
 	var marker := {
+		"schema_version": SCHEMA_VERSION,
 		"ts": Time.get_datetime_string_from_system(),
 		"session_dir": session_dir,
 		"clean_exit": false,
 		"frozen": true,
+		"context": _freeze_context,
 		"freeze_ms": elapsed_ms,
 		"frame": frame,
 		"freeze_dump": dump_rel,
@@ -1216,7 +1247,9 @@ func record_plugins(plugins: Array, source: String = "runtime") -> Dictionary:
 func _record_plugins(info: Dictionary) -> void:
 	if writer == null:
 		return
-	writer.post_json(session_dir.path_join("mods.json"), info)
+	var mod_out: Dictionary = info.duplicate(true)
+	mod_out["schema_version"] = SCHEMA_VERSION
+	writer.post_json(session_dir.path_join("mods.json"), mod_out)
 	log_event("SYSTEM", "MOD_LIST", {
 		"source": info.get("source", ""),
 		"count": info.get("count", 0),
@@ -1295,7 +1328,7 @@ func _run_asset_audit_chunked() -> void:
 	_audit_running = false
 	if writer == null:
 		return
-	var record := {"ts": Time.get_datetime_string_from_system(), "frame": Engine.get_process_frames()}
+	var record := {"schema_version": SCHEMA_VERSION, "ts": Time.get_datetime_string_from_system(), "frame": Engine.get_process_frames()}
 	for key in result.keys():
 		record[key] = result[key]
 	writer.append_json("assets.jsonl", record)
@@ -1317,6 +1350,7 @@ func _publish_last_known_state(clean_exit: bool, extra: Dictionary = {}) -> void
 		return
 	var player := _get_player()
 	var state := {
+		"schema_version": SCHEMA_VERSION,
 		"ts": Time.get_datetime_string_from_system(),
 		"session_dir": session_dir,
 		"clean_exit": clean_exit,
@@ -1353,6 +1387,41 @@ func _get_player() -> Node3D:
 	return _player
 
 
+## Collapse variable tokens (hex ids, decimal numbers) so engine warnings that embed a
+## changing form id, frame number or node id still dedup as the same message.
+static func _normalize_message(msg: String) -> String:
+	var out := ""
+	var i := 0
+	var n := msg.length()
+	while i < n:
+		var ch := msg[i]
+		if ch == "0" and i + 1 < n and (msg[i + 1] == "x" or msg[i + 1] == "X"):
+			var j := i + 2
+			while j < n:
+				var c := msg[j]
+				if (c >= "0" and c <= "9") or (c >= "a" and c <= "f") or (c >= "A" and c <= "F"):
+					j += 1
+				else:
+					break
+			if j > i + 2:
+				out += "0x#"
+				i = j
+				continue
+			out += ch
+			i += 1
+			continue
+		if ch >= "0" and ch <= "9":
+			var k := i + 1
+			while k < n and msg[k] >= "0" and msg[k] <= "9":
+				k += 1
+			out += "#"
+			i = k
+			continue
+		out += ch
+		i += 1
+	return out
+
+
 ## Scene fallback context for runs where the host does not set the "current_cell" meta.
 func _scene_path() -> String:
 	if is_inside_tree():
@@ -1360,7 +1429,9 @@ func _scene_path() -> String:
 		if tree != null:
 			var scene := tree.current_scene
 			if scene != null and scene.scene_file_path != "":
-				_last_scene_cache = scene.scene_file_path
+				if scene.scene_file_path != _last_scene_cache:
+					_last_scene_cache = scene.scene_file_path
+					_last_scene_change_msec = Time.get_ticks_msec()
 				return _last_scene_cache
 	# At shutdown current_scene is already cleared; keep the last known scene path.
 	return _last_scene_cache
@@ -1426,6 +1497,71 @@ func _init_session_dir() -> void:
 	session_dir = candidate
 	DirAccess.make_dir_recursive_absolute(session_dir.path_join("snapshots"))
 	DirAccess.make_dir_recursive_absolute(session_dir.path_join("ring_dumps"))
+	_prune_old_sessions()
+
+
+## Retention: keep at most max_sessions session folders (including the new one) and stay
+## under max_total_session_mb by deleting the oldest sessions first. Never touches files
+## outside session_* folders under session_root.
+func _prune_old_sessions() -> void:
+	if session_root == "":
+		return
+	var dir := DirAccess.open(session_root)
+	if dir == null:
+		return
+	var sessions: Array = []
+	for name in dir.get_directories():
+		var n: String = str(name)
+		if not n.begins_with("session_"):
+			continue
+		var p: String = session_root.path_join(n)
+		if p == session_dir:
+			continue
+		if n < session_dir.get_file():
+			sessions.append({"path": p, "name": n, "size": _dir_size_mb(p)})
+	sessions.sort_custom(func(a, b): return str(a["name"]) < str(b["name"]))
+	var total: float = _dir_size_mb(session_dir)
+	for s in sessions:
+		total += float(s["size"])
+	while sessions.size() > maxi(0, max_sessions - 1):
+		var old: Dictionary = sessions.pop_front()
+		_remove_dir_recursive(str(old["path"]))
+		total -= float(old["size"])
+	if max_total_session_mb > 0.0:
+		while total > max_total_session_mb and not sessions.is_empty():
+			var old2: Dictionary = sessions.pop_front()
+			_remove_dir_recursive(str(old2["path"]))
+			total -= float(old2["size"])
+
+
+func _dir_size_mb(path: String) -> float:
+	var bytes: int = 0
+	var d := DirAccess.open(path)
+	if d == null:
+		return 0.0
+	d.include_hidden = true
+	d.include_navigational = false
+	for f in d.get_files():
+		var file := FileAccess.open(path.path_join(str(f)), FileAccess.READ)
+		if file != null:
+			bytes += file.get_length()
+			file.close()
+	for sub in d.get_directories():
+		var sub_bytes: int = int(_dir_size_mb(path.path_join(str(sub))) * 1048576.0)
+		bytes += sub_bytes
+	return float(bytes) / 1048576.0
+
+
+func _remove_dir_recursive(path: String) -> void:
+	var d := DirAccess.open(path)
+	if d != null:
+		d.include_hidden = true
+		d.include_navigational = false
+		for f in d.get_files():
+			DirAccess.remove_absolute(path.path_join(str(f)))
+		for sub in d.get_directories():
+			_remove_dir_recursive(path.path_join(str(sub)))
+	DirAccess.remove_absolute(path)
 
 
 func _setup_default_keybind() -> void:
@@ -1485,7 +1621,9 @@ func shutdown() -> void:
 				"avg_us": snappedf(float(_diag_sum_usec) / maxf(1.0, float(_diag_frames)), 0.1),
 				"max_us": _diag_max_usec,
 			}
+			extra["hitch_events_on_snapshot_frames"] = _snapshot_capture_hitches
 			var summary: Dictionary = perf.summary(duration_s, extra)
+			summary["schema_version"] = SCHEMA_VERSION
 			summary["timestamp"] = Time.get_datetime_string_from_system()
 			writer.post_json(session_dir.path_join("performance_summary.json"), summary)
 			log_event("PERF", "SESSION_SUMMARY", summary)

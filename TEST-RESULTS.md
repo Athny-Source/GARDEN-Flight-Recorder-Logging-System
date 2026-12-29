@@ -134,8 +134,8 @@ Notes from this run:
   `actors` group have no local `MeshInstance3D` (visual puppets are decoupled). Fixed
   after the run: `NO_RENDERABLE_MESHES` is only raised for non-Garden actors, `mesh_count`
   is always reported, and `npc_errors.jsonl` writes at most one row per actor+error
-  signature per 30 s (serialised on the writer thread). Tests 118 passed; not re-run in
-  game after that fix.
+  signature per 30 s (serialised on the writer thread). Tests 123 passed after the
+  follow-up fixes below; not re-run in game.
 
 ## Overall performance impact
 

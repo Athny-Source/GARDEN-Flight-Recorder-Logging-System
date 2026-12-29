@@ -238,10 +238,25 @@ func _write_atomic_locked(path: String, text: String) -> void:
 	_write_text_unlocked(tmp, text)
 	if DirAccess.rename_absolute(tmp, path) == OK:
 		return
-	# Windows can refuse a rename over an existing or briefly locked file: remove the
-	# target and retry once, then fall back to a direct write so the marker still lands.
+	# Windows can refuse a rename over an existing or briefly locked file. Never delete
+	# the target first: move the old file aside as .prev, put the new file in place, and
+	# clean up .prev only on success. A crash at any point leaves either the old or the
+	# new state readable (never both gone).
+	var prev := path + ".prev"
 	if FileAccess.file_exists(path):
-		DirAccess.remove_absolute(path)
+		if DirAccess.rename_absolute(path, prev) != OK:
+			# Could not move the old file aside (locked): write in place as a last resort.
+			_write_text_unlocked(path, text)
+			DirAccess.remove_absolute(tmp)
+			return
+		if DirAccess.rename_absolute(tmp, path) == OK:
+			DirAccess.remove_absolute(prev)
+			return
+		# New file could not be placed: restore the previous file.
+		DirAccess.rename_absolute(prev, path)
+		_write_text_unlocked(path, text)
+		DirAccess.remove_absolute(tmp)
+		return
 	if DirAccess.rename_absolute(tmp, path) == OK:
 		return
 	_write_text_unlocked(path, text)

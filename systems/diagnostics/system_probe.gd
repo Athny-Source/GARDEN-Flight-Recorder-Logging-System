@@ -6,8 +6,9 @@ extends RefCounted
 ## Deliberately excludes user-identifying data: no username, hostname, MAC or public IP.
 
 
-static func collect(plugins_path: String = "") -> Dictionary:
+static func collect(plugins_path: String = "", include_user_args: bool = false, schema_version: int = 1) -> Dictionary:
 	return {
+		"schema_version": schema_version,
 		"timestamp": Time.get_datetime_string_from_system(),
 		"engine": Engine.get_version_info(),
 		"project": {
@@ -25,7 +26,8 @@ static func collect(plugins_path: String = "") -> Dictionary:
 		"settings": _settings_info(),
 		"audio": _audio_info(),
 		"mods": probe_plugins(plugins_path),
-		"cmdline_user_args": OS.get_cmdline_user_args(),
+		# User CLI args are excluded by default (they can contain account names/paths).
+		"cmdline_user_args": OS.get_cmdline_user_args() if include_user_args else [],
 	}
 
 

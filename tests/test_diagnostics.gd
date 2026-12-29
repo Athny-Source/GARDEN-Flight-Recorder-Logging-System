@@ -44,6 +44,7 @@ func _ready() -> void:
 	await _test_performance_logging()
 	await _test_latency_probe()
 	await _test_garden_fallbacks()
+	await _test_retention_and_helpers()
 	await _test_timings_and_cells()
 	await _test_streaming_scripts_markers()
 	await _test_lastbreath_and_alerts()
@@ -404,6 +405,36 @@ func _test_garden_fallbacks() -> void:
 	GardenDiagnostics._last_cell_cache = ""
 	if had_meta:
 		get_tree().root.set_meta("current_cell", "CellB")
+
+
+func _test_retention_and_helpers() -> void:
+	_check("dedup key normalisation collapses ids and numbers",
+		GardenDiagnostics._normalize_message("actor 0x00AB12 at frame 123 failed") == GardenDiagnostics._normalize_message("actor 0xFF9999 at frame 9 failed"),
+		GardenDiagnostics._normalize_message("actor 0x00AB12 at frame 123 failed"))
+	var si := _parse_json(_read_text(_session("system_info.json")))
+	_check("system_info carries schema_version", int(si.get("schema_version", 0)) >= 1, str(si.keys()))
+	var ev := _parse_jsonl(_read_text(_session("events.jsonl")))
+	_check("events carry schema_version", not ev.is_empty() and int(ev[0].get("schema_version", 0)) >= 1, str(ev[0].keys()) if not ev.is_empty() else "no events")
+	_check("latency probe is opt-in (default off)", GardenDiagnostics.enable_latency_probe == false,
+		str(GardenDiagnostics.enable_latency_probe))
+	# Retention: fake older sessions are pruned when max_sessions is exceeded.
+	var root := GardenDiagnostics.session_root
+	var cur := GardenDiagnostics.session_dir
+	var old1 := root.path_join("session_1999-01-01_00-00-00")
+	var old2 := root.path_join("session_1999-01-02_00-00-00")
+	DirAccess.make_dir_recursive_absolute(old1)
+	DirAccess.make_dir_recursive_absolute(old2)
+	var f := FileAccess.open(old1.path_join("blob.bin"), FileAccess.WRITE)
+	if f != null:
+		f.store_32(1)
+		f.close()
+	var saved_max := GardenDiagnostics.max_sessions
+	GardenDiagnostics.max_sessions = 1
+	GardenDiagnostics._prune_old_sessions()
+	_check("retention prunes older sessions and keeps the current one",
+		not DirAccess.dir_exists_absolute(old1) and not DirAccess.dir_exists_absolute(old2) and DirAccess.dir_exists_absolute(cur),
+		"old1=%s old2=%s cur=%s" % [str(DirAccess.dir_exists_absolute(old1)), str(DirAccess.dir_exists_absolute(old2)), str(DirAccess.dir_exists_absolute(cur))])
+	GardenDiagnostics.max_sessions = saved_max
 
 
 func _test_timings_and_cells() -> void:

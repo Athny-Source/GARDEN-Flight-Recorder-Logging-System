@@ -2,7 +2,7 @@
 
 ## 1. Objective
 
-An always-on, low-overhead diagnostic logging and flight-recorder layer for Garden Engine (Godot 4.5+ fork running Fallout 4). It starts with the game, captures engine, script and NPC anomalies without frame-time stutters, takes periodic and event-triggered screenshots, keeps a 60-second telemetry ring in RAM, and answers F10 with a lossless snapshot plus ring dump. No engine rebuild is required: the native `Logger` class is the hook.
+An always-on diagnostic logging and flight-recorder layer for Garden Engine (Godot 4.5+ fork running Fallout 4). It starts with the game, captures engine, script and NPC anomalies, takes periodic and event-triggered screenshots, keeps a 60-second telemetry ring in RAM, and answers F10 with a lossless snapshot plus ring dump. No engine rebuild is required: the native `Logger` class is the hook. Measured cost is in `BENCHMARKS.md`: autoload `_process` is 29-42 us average (0.8-1.6 ms max); snapshot GPU readback is 20-70 ms each and the overall 0.5-1 % average FPS impact is a model, not a completed warm A/B.
 
 ## 2. Architecture
 
@@ -241,7 +241,7 @@ Key: engine errors use `file:line|msg` (the Logger fills file/line for runtime e
 
 | Tag | Trigger | Image | Ring dump | State JSON |
 | --- | --- | --- | --- | --- |
-| `auto` | every `auto_screenshot_interval` (10 s) | JPG 0.85 (`use_jpg_for_auto`) | no | yes |
+| `auto` | every `auto_screenshot_interval` (20 s) | JPG 0.85 (`use_jpg_for_auto`) | no | yes |
 | `event` | new unique engine error, frame hitch, NPC audit failure; backoff `event_snapshot_cooldown` (5 s) x1, x2, x4 ... up to `event_snapshot_max_backoff` (8), reset after 60 s quiet | JPG 0.85 | yes | yes |
 | `manual` | F10 (`diag_snapshot`) or `trigger_snapshot("manual", true)` | lossless PNG | yes | yes |
 
@@ -350,7 +350,7 @@ Optional SQLite (WAL) extension: if 2+ hour sessions make JSONL awkward, add a w
 
 Environment: Godot 4.8.stable.official.6b1d9928d, Nobara Linux, Vulkan Forward+, RTX 4070.
 
-- `tests/run_tests.sh --no-visual`: 118 passed, 0 failed.
+- `tests/run_tests.sh --no-visual`: 123 passed, 0 failed.
 - Windowed `tests/screenshot_smoke.tscn` at 480x270: 5 auto JPGs and one manual PNG with correct magic bytes, all paired state JSONs without `image_error`; `system_info.json` recorded `NVIDIA GeForce RTX 4070` (vulkan, forward_plus); `performance.jsonl` written; smoke passed twice.
 - Live sample at 480x270 on the RTX 4070: `fps_avg` 118.4, `fps_min` 24.3, `frame_time_max_ms` 41.08; latency probe measured 33.98 ms (cloudflare) and 33.82 ms (google); `system_info.json` carries settings, audio, `gpu.driver_info: ["i915", ""]` (Mesa probe on this run) and DPI 96.
 - Demo (`demo/demo.tscn`, `--quit-after 1400`): `events.jsonl` contains `SESSION_START`, `FRAME_HITCH`, `NPC_ERROR BrokenBot`, `NPC_ERROR FellBot`, `SNAPSHOT AUTO`, `SNAPSHOT EVENT`, `SESSION_END`; `npc_errors.jsonl` has both broken actors; exit code 0.
@@ -397,9 +397,15 @@ Warm-cache follow-up: a 300 s scripted baseline walk after the pipeline cache wa
 - Actor metadata names are conventions (`form_id`, `editor_id`, `current_ai_package`, `papyrus_errors`, `current_cell`); adapt them in one place if the game uses different ones.
 - Headless runs report `gpu.adapter_name = "headless (no renderer)"`, empty vendor and API version, and zero VRAM; windowed runs report the real adapter.
 - `kernel` is only filled on Godot builds that expose `OS.get_kernel_version()`; otherwise it stays empty.
-- Latency is TCP connect time (1 ms polling resolution), not ICMP ping, so it reflects reachability and handshake latency to a real service port. Defaults are public DNS ports; point `latency_targets` at the GARDEN game server for gameplay-relevant numbers. Probes stop immediately on shutdown and are disabled when `enable_latency_probe` is false.
+- Latency is TCP connect time (1 ms polling resolution), not ICMP ping, so it reflects reachability and handshake latency to a port. The probe is opt-in: `enable_latency_probe` defaults to false because it opens outbound connections. The example targets are public DNS resolvers and only used when enabled; point `latency_targets` at the actual game server for gameplay-relevant numbers. Probes stop immediately on shutdown.
 - First frames after load can contain startup stalls; they are counted in `frame_time_worst_ms` and `hitches_over_*` and therefore lower `fps_min` / `fps_avg` on very short sessions. Use `performance.jsonl` intervals to separate load from gameplay.
 - The asset audit is a full-tree scan; it runs on manual snapshots and explicit calls only, never per frame, and caps the listed issues at 50 paths while still counting the total.
 - Streaming, script-call timing, cell load_ms, network session stats and game markers are host-driven: the standalone project has no game logic, so the G.A.R.D.E.N adapter calls `log_streaming`, `log_script_call`, `log_cell_enter(..., load_ms)`, `log_network_stats` and the `mark()` wrappers. The demo scene shows example calls.
 - `last_known_state.json` is meant for post-mortems; while the game runs its `clean_exit` is false and only a clean `shutdown()` sets it true. A frozen marker from the watchdog can be overwritten by the next normal 2 s update if the main thread recovers.
-- `cmdline_user_args` are recorded verbatim (they may contain a local path the launcher passed); `plugins.txt` and `mods.json` contain mod file names. Both are visible in the "Send diagnostics" bundle preview.
+- `cmdline_user_args` are excluded by default (`collect_cmdline_user_args = false`) because they can contain paths or account names. When enabled they are recorded verbatim. `plugins.txt` and `mods.json` contain mod file names. Session files also include absolute node paths in snapshots/asset audits. The "Send diagnostics" bundle preview/redaction belongs to the launcher and is not implemented in this repo; the README Privacy section lists everything collected.
+- Retention: `_prune_old_sessions()` runs at session start and deletes the oldest `session_*` folders under `session_root` until at most `max_sessions` (default 5) remain and their total is under `max_total_session_mb` (default 256). The current session is never pruned.
+- Engine warning/error dedup keys pass through `_normalize_message()` (hex ids and decimal numbers collapsed to `#`) so messages with changing form ids or frame numbers dedup together. `npc_errors.jsonl` records at most one row per actor+error signature per 30 s.
+- Freeze dumps, freeze markers and `MAIN_THREAD_FREEZE` payloads carry `context`: `scene_load` when the freeze happened within 10 s of session start or a scene change (or before frame 30), otherwise `runtime`.
+- Snapshot capture frames are not excluded from hitch accounting: a frame over `frame_hitch_ms` during a capture logs `PERF FRAME_HITCH` with `diag_snapshot: true`, uses its own dedup key, and increments `performance_summary.json.hitch_events_on_snapshot_frames`. Capture frames do not trigger further event snapshots.
+- Atomic marker writes never delete the target first: on rename failure the old file is moved to `.prev`, the new file placed, and `.prev` removed only on success (or the old file restored). This closes the delete-then-crash data-loss window.
+- `schema_version` (1) is written into events, `system_info.json`, snapshots, ring dumps, freeze dumps, `last_known_state.json`, `performance_summary.json`, `mods.json` and `assets.jsonl`.
