@@ -102,7 +102,13 @@ var _last_event_code: String = ""
 var _last_event_ts: String = ""
 var _input_history: Array = []
 var _last_cell: String = ""
+var _last_seen_meta_cell: String = ""
 var _cell_entered_msec: int = 0
+var _latency_poll_timer: float = 0.0
+var _last_npc_infos: Array = []
+var _last_npc_scan_msec: int = -1000000
+var _audio_state_cache: Dictionary = {}
+var _audio_state_msec: int = -1000000
 var _peak_ram_mb: float = 0.0
 var _peak_vram_mb: float = 0.0
 var _last_memory_alert_msec: int = -1000000
@@ -235,7 +241,10 @@ func _process(delta: float) -> void:
 		perf.hitch_ms = frame_hitch_ms
 		perf.track(_frame_ms)
 
-	_drain_latency(now_ms)
+	_latency_poll_timer += delta
+	if _latency_poll_timer >= 0.1:
+		_latency_poll_timer = 0.0
+		_drain_latency(now_ms)
 
 	_lastbreath_timer += delta
 	if _lastbreath_timer >= maxf(0.1, lastbreath_interval):
@@ -491,7 +500,16 @@ func _write_ring_dump(trigger: String) -> String:
 
 func _collect_full_state_dump(trigger: String, image_path: String, reason: String) -> Dictionary:
 	var player := _get_player()
-	var npcs: Array = _scan_nearby_npcs() if collect_npcs_in_state else []
+	var npcs: Array = []
+	if collect_npcs_in_state:
+		var now_ms := Time.get_ticks_msec()
+		var cache_limit_ms: int = maxi(1000, int(npc_scan_interval * 1500.0))
+		# Periodic (auto) snapshots reuse the last audit scan when it is fresh; event and
+		# manual snapshots always scan fresh so the state matches the frame exactly.
+		if trigger == "auto" and now_ms - _last_npc_scan_msec <= cache_limit_ms:
+			npcs = _last_npc_infos.duplicate(true)
+		else:
+			npcs = _scan_nearby_npcs()
 	var dump := {
 		"timestamp": Time.get_datetime_string_from_system(),
 		"trigger": trigger,
@@ -506,10 +524,20 @@ func _collect_full_state_dump(trigger: String, image_path: String, reason: Strin
 		"network": _network_stats.duplicate(true),
 	}
 	if collect_audio_in_state:
-		dump["audio"] = _collect_audio_state()
+		dump["audio"] = _get_audio_state(0 if trigger != "auto" else 10000)
 	if reason != "":
 		dump["reason"] = reason
 	return dump
+
+
+## Audio counts are tree-wide scans; auto snapshots may reuse a result up to max_age_ms old.
+func _get_audio_state(max_age_ms: int) -> Dictionary:
+	var now_ms := Time.get_ticks_msec()
+	if max_age_ms > 0 and not _audio_state_cache.is_empty() and now_ms - _audio_state_msec <= max_age_ms:
+		return _audio_state_cache.duplicate(true)
+	_audio_state_cache = _collect_audio_state()
+	_audio_state_msec = now_ms
+	return _audio_state_cache.duplicate(true)
 
 
 func _collect_audio_state() -> Dictionary:
@@ -661,14 +689,8 @@ func _push_telemetry() -> void:
 		return
 	ring.capacity = maxi(1, ring_capacity)
 	var player := _get_player()
+	_sync_cell_from_meta()
 	var cell := _current_cell()
-	if cell != _last_cell:
-		if _last_cell != "" and _last_cell != "UNKNOWN":
-			log_cell_exit(_last_cell)
-		if cell != "UNKNOWN":
-			log_cell_enter(cell)
-		else:
-			_last_cell = cell
 	ring.push({
 		"ts": Time.get_datetime_string_from_system(),
 		"frame": Engine.get_process_frames(),
@@ -689,8 +711,26 @@ func _push_telemetry() -> void:
 # Nearby NPC scanning and auditing
 # ---------------------------------------------------------------------------
 
+## Cell transitions driven by the root "current_cell" meta. Only a real meta change
+## triggers a transition, so an explicit log_cell_enter() is not undone by a stale meta.
+func _sync_cell_from_meta() -> void:
+	var meta_cell := _current_cell()
+	if meta_cell == _last_seen_meta_cell:
+		return
+	_last_seen_meta_cell = meta_cell
+	if _last_cell != "" and _last_cell != "UNKNOWN" and _last_cell != meta_cell:
+		log_cell_exit(_last_cell)
+	if meta_cell != "UNKNOWN":
+		if meta_cell != _last_cell:
+			log_cell_enter(meta_cell)
+	else:
+		_last_cell = meta_cell
+
+
 func _audit_nearby_npcs(now_ms: int) -> void:
 	var npcs: Array = _scan_nearby_npcs()
+	_last_npc_infos = npcs
+	_last_npc_scan_msec = now_ms
 	_nearby_npc_count = npcs.size()
 	_nearby_npc_error_count = 0
 	if npcs.is_empty():
@@ -784,7 +824,7 @@ func _on_main_thread_freeze(elapsed_ms: int) -> void:
 		"last_ring_entry": last_entry,
 		"headless": _headless,
 	}
-	writer.write_text_now(session_dir.path_join("last_known_state.json"), JSON.stringify(marker, "	"))
+	writer.write_text_now_atomic(session_dir.path_join("last_known_state.json"), JSON.stringify(marker, "	"))
 
 
 # ---------------------------------------------------------------------------

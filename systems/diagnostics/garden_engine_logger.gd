@@ -20,8 +20,12 @@ func _log_error(function: String, file: String, line: int, code: String,
 		script_backtraces: Array[ScriptBacktrace]) -> void:
 	var traces: Array[String] = []
 	for bt in script_backtraces:
-		if bt != null:
+		if bt == null:
+			continue
+		if bt.has_method("format"):
 			traces.append(bt.format())
+		else:
+			traces.append(str(bt))
 
 	var label: String = TYPE_LABELS[error_type] if error_type >= 0 and error_type < TYPE_LABELS.size() else "ERROR"
 	var msg: String = rationale if rationale != "" else code

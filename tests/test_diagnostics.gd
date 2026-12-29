@@ -351,6 +351,19 @@ func _test_timings_and_cells() -> void:
 		if e.get("cat", "") == "CELL" and e.get("code", "") == "CELL_ENTER" and str(e.get("data", {}).get("cell", "")) == "CellC":
 			cell_c_payload = e.get("data", {})
 	_check("log_cell_enter carries load_ms and extras", float(cell_c_payload.get("load_ms", 0.0)) == 42.5 and int(cell_c_payload.get("hlod_misses", 0)) == 3)
+	# The explicit CellC enter must not be undone by the still-CellB meta on the next ring tick.
+	var cell_c_index := -1
+	for i in events.size():
+		var e: Dictionary = events[i]
+		if e.get("cat", "") == "CELL" and e.get("code", "") == "CELL_ENTER" and str(e.get("data", {}).get("cell", "")) == "CellC":
+			cell_c_index = i
+	var cell_pingpong := false
+	if cell_c_index >= 0:
+		for i in range(cell_c_index + 1, events.size()):
+			var e: Dictionary = events[i]
+			if e.get("cat", "") == "CELL" and str(e.get("data", {}).get("cell", "")) in ["CellB", "CellC"]:
+				cell_pingpong = true
+	_check("explicit log_cell_enter is not undone by stale current_cell meta", not cell_pingpong)
 
 
 func _test_streaming_scripts_markers() -> void:

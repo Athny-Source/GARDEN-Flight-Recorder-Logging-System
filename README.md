@@ -43,7 +43,7 @@ Status: implemented and verified with the headless acceptance suite and a window
 | `systems/diagnostics/latency_probe.gd` | Background TCP-connect latency probe with configurable targets. |
 | `systems/diagnostics/asset_auditor.gd` | On-demand mesh/audio integrity scan for `assets.jsonl`. |
 | `demo/` | Manual demo scene: fake player, healthy actor and two broken actors, F10 support. |
-| `tests/test_diagnostics.gd` | 97-check headless acceptance suite (session start, system info, plugins, dedup, ring, snapshots, performance, latency, timings/cells, streaming/scripts/markers, last-breath/memory alerts, input/audio/asset audit, NPC audit, hitch, freeze, shutdown). |
+| `tests/test_diagnostics.gd` | 98-check headless acceptance suite (session start, system info, plugins, dedup, ring, snapshots, performance, latency, timings/cells, streaming/scripts/markers, last-breath/memory alerts, input/audio/asset audit, NPC audit, hitch, freeze, shutdown). |
 | `tests/screenshot_smoke.gd` | Windowed smoke test: real JPG and PNG files plus paired state JSON, real GPU adapter, performance sample. |
 | `tests/run_tests.sh` | Runs import, headless suite, and the windowed smoke test when a display exists. |
 | `docs/design.md` | Architecture, threading model, data schemas, integration checklist, acceptance matrix, limits. |
@@ -146,7 +146,7 @@ godot --path . --resolution 480x270 res://tests/screenshot_smoke.tscn
 godot --path . --quit-after 1400   # manual demo scene
 ```
 
-Verified output on Godot 4.8 stable: headless suite 97 passed, 0 failed (two consecutive runs); windowed smoke test all checks passed twice (real JPG/PNG snapshots paired with state JSON, real NVIDIA adapter in `system_info.json`, `performance.jsonl` written); demo run recorded `NPC_ERROR` for both broken actors, `FRAME_HITCH`, `SNAPSHOT AUTO/EVENT` and a clean `SESSION_END` with exit code 0. Gate check: `GARDEN_DIAGNOSTICS=0` creates no session folder.
+Verified output on Godot 4.8 stable: headless suite 98 passed, 0 failed (two consecutive runs); windowed smoke test all checks passed twice (real JPG/PNG snapshots paired with state JSON, real NVIDIA adapter in `system_info.json`, `performance.jsonl` written); demo run recorded `NPC_ERROR` for both broken actors, `FRAME_HITCH`, `SNAPSHOT AUTO/EVENT` and a clean `SESSION_END` with exit code 0. Gate check: `GARDEN_DIAGNOSTICS=0` creates no session folder.
 
 ## Proposed: Diagnostics mode (launcher)
 

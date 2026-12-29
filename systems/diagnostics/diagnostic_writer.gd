@@ -123,6 +123,13 @@ func write_text_now(path: String, text: String) -> void:
 	_file_mutex.unlock()
 
 
+## Watchdog thread: atomic write (tmp + rename) under the file mutex.
+func write_text_now_atomic(path: String, text: String) -> void:
+	_file_mutex.lock()
+	_write_atomic_locked(path, text)
+	_file_mutex.unlock()
+
+
 ## Flush everything, drain the queue, join the worker thread.
 func shutdown() -> void:
 	if not _running:
@@ -185,6 +192,12 @@ func _write_text_unlocked(path: String, text: String) -> void:
 
 
 func _write_atomic(path: String, text: String) -> void:
+	_file_mutex.lock()
+	_write_atomic_locked(path, text)
+	_file_mutex.unlock()
+
+
+func _write_atomic_locked(path: String, text: String) -> void:
 	var tmp := path + ".tmp"
 	_write_text_unlocked(tmp, text)
 	if DirAccess.rename_absolute(tmp, path) != OK:
