@@ -23,14 +23,20 @@ func _ready() -> void:
 	GardenDiagnostics.npc_scan_interval = 0.25
 	GardenDiagnostics.frame_hitch_ms = 100000.0
 	GardenDiagnostics.event_snapshot_cooldown = 0.0
+	GardenDiagnostics.perf_sample_interval = 0.2
+	GardenDiagnostics.latency_alert_cooldown = 0.0
+	GardenDiagnostics.latency_warn_ms = 200.0
 
 	await _test_session_start()
+	await _test_system_info()
 	await _test_deduplication()
 	await _test_ring_buffer()
 	await _test_snapshots_headless()
+	await _test_performance_logging()
+	await _test_latency_probe()
 	await _test_npc_audit()
 	await _test_hitch_and_freeze()
-	_test_shutdown()
+	await _test_shutdown()
 
 	print("RESULT: %d passed, %d failed" % [_passes, _failures])
 	print("ALL TESTS PASSED" if _failures == 0 else "TESTS FAILED")
@@ -56,6 +62,27 @@ func _test_session_start() -> void:
 	_check("session.log mirrors events", _read_text(_session("session.log")).contains("SESSION_START"))
 	_check("session folders created",
 		DirAccess.dir_exists_absolute(_session("snapshots")) and DirAccess.dir_exists_absolute(_session("ring_dumps")))
+
+
+func _test_system_info() -> void:
+	await _wait(0.3)
+	var info := _parse_json(_read_text(_session("system_info.json")))
+	_check("system_info.json written", not info.is_empty())
+	_check("system info has os/cpu/memory/gpu/display/engine",
+		info.has("os") and info.has("cpu") and info.has("memory") and info.has("gpu") and info.has("display") and info.has("engine"))
+	var cpu: Dictionary = info.get("cpu", {})
+	_check("cpu model and core count recorded", str(cpu.get("model", "")) != "" and int(cpu.get("logical_cores", 0)) > 0, str(cpu))
+	var mem: Dictionary = info.get("memory", {})
+	_check("memory total recorded", float(mem.get("total_mb", 0.0)) > 0.0, str(mem))
+	var gpu: Dictionary = info.get("gpu", {})
+	_check("gpu adapter and rendering driver recorded",
+		str(gpu.get("adapter_name", "")) != "" and str(gpu.get("rendering_driver", "")) != "", str(gpu))
+	var events := _parse_jsonl(_read_text(_session("events.jsonl")))
+	var start: Dictionary = {}
+	for e in events:
+		if e.get("code", "") == "SESSION_START":
+			start = e
+	_check("SESSION_START embeds the system snapshot", not start.get("data", {}).get("system", {}).is_empty())
 
 
 func _test_deduplication() -> void:
@@ -150,6 +177,69 @@ func _test_snapshots_headless() -> void:
 		if f.begins_with("auto_") and f.ends_with(".json"):
 			auto_count += 1
 	_check("periodic auto snapshot JSON written", auto_count >= 1, "auto=%d" % auto_count)
+
+
+func _test_performance_logging() -> void:
+	await _wait(0.8)
+	var samples := _parse_jsonl(_read_text(_session("performance.jsonl")))
+	_check("performance.jsonl samples written", samples.size() >= 2, "n=%d" % samples.size())
+	if samples.is_empty():
+		return
+	var s: Dictionary = samples[samples.size() - 1]
+	var keys_ok := true
+	for key in ["ts", "frame", "interval_s", "frames", "fps_avg", "fps_min", "frame_time_avg_ms",
+			"frame_time_max_ms", "hitch_count", "vram_mb", "ram_mb", "draw_calls", "active_objects",
+			"cell", "npc_count", "ping_ms"]:
+		if not s.has(key):
+			keys_ok = false
+	_check("performance sample carries FPS and machine fields", keys_ok, str(s.keys()))
+	_check("performance sample counts frames and positive fps",
+		int(s.get("frames", 0)) > 0 and float(s.get("fps_avg", 0.0)) > 0.0, str(s))
+	_check("performance interval matches perf_sample_interval",
+		absf(float(s.get("interval_s", 0.0)) - 0.2) < 0.25, str(s.get("interval_s", "")))
+
+
+func _test_latency_probe() -> void:
+	var server := TCPServer.new()
+	var err: Error = server.listen(0, "127.0.0.1")
+	var port: int = 0
+	if err == OK:
+		port = server.get_local_port()
+	_check("local TCP listener for probe test", err == OK and port > 0, "err=%d" % err)
+
+	GardenDiagnostics.start_latency_probe([
+		{"label": "probe_local", "host": "127.0.0.1", "port": port},
+		{"label": "probe_dead", "host": "127.0.0.1", "port": 1},
+	], 0.3, 700)
+	await _wait(1.3)
+
+	var net := _parse_jsonl(_read_text(_session("network.jsonl")))
+	var local_ok := false
+	var local_ms := -1.0
+	var dead_failed := false
+	for r in net:
+		var target: String = str(r.get("target", ""))
+		if target == "probe_local" and bool(r.get("ok", false)):
+			local_ok = true
+			local_ms = float(r.get("ms", -1.0))
+		if target == "probe_dead" and not bool(r.get("ok", true)):
+			dead_failed = true
+	_check("latency probe measured local TCP connect", local_ok and local_ms >= 0.0, "ms=%s" % str(local_ms))
+	_check("latency probe reports refused connection", dead_failed)
+
+	var snap: Array = GardenDiagnostics.ring.snapshot()
+	var last: Dictionary = snap[snap.size() - 1]
+	_check("ring telemetry carries ping_ms", last.has("ping_ms") and float(last.get("ping_ms", -1.0)) >= 0.0,
+		str(last.get("ping_ms", "missing")))
+
+	var events := _parse_jsonl(_read_text(_session("events.jsonl")))
+	var net_warn := false
+	for e in events:
+		if e.get("cat", "") == "NET" and e.get("code", "") == "LATENCY_FAILED" \
+				and str(e.get("data", {}).get("target", "")) == "probe_dead":
+			net_warn = true
+	_check("NET LATENCY_FAILED warn logged for dead target", net_warn)
+	server.stop()
 
 
 func _test_npc_audit() -> void:
@@ -262,7 +352,35 @@ func _test_shutdown() -> void:
 	_check("shutdown writes SESSION_END", not end_event.is_empty())
 	_check("shutdown drains writer buffers", GardenDiagnostics.writer.buffered_bytes() == 0)
 	_check("shutdown stops watchdog", GardenDiagnostics.watchdog == null)
+	_check("shutdown stops latency probe", GardenDiagnostics.latency == null)
 	_check("shutdown removes the native engine logger", GardenDiagnostics.engine_logger == null)
+
+	var summary := _parse_json(_read_text(_session("performance_summary.json")))
+	_check("performance_summary.json written", not summary.is_empty())
+	var summary_keys_ok := true
+	for key in ["duration_s", "frames", "fps_avg", "fps_1pct_low", "fps_min", "frame_time_avg_ms",
+			"frame_time_p99_ms", "frame_time_worst_ms", "hitches_over_50ms", "hitches_over_250ms",
+			"hitches_over_1000ms", "ping"]:
+		if not summary.has(key):
+			summary_keys_ok = false
+	_check("performance summary has session FPS stats and ping block", summary_keys_ok, str(summary.keys()))
+	_check("performance summary counted frames and tracked pings",
+		int(summary.get("frames", 0)) > 0 and int(summary.get("ping", {}).get("samples", 0)) > 0,
+		"frames=%s" % str(summary.get("frames", "missing")))
+	var summary_event := false
+	for e in events:
+		if e.get("cat", "") == "PERF" and e.get("code", "") == "SESSION_SUMMARY":
+			summary_event = true
+	_check("PERF SESSION_SUMMARY event logged", summary_event)
+
+	var top_files := _list_files(_session_dir)
+	var expected := ["system_info.json", "performance.jsonl", "network.jsonl", "events.jsonl", "session.log"]
+	var files_ok := true
+	for f in expected:
+		if not top_files.has(f):
+			files_ok = false
+	_check("session holds system_info, performance, network and event streams", files_ok, str(top_files))
+
 	_check("shutdown is idempotent", true)
 	GardenDiagnostics.shutdown()
 

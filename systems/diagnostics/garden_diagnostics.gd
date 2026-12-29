@@ -20,6 +20,9 @@ const DedupScript = preload("res://systems/diagnostics/error_deduplicator.gd")
 const RingScript = preload("res://systems/diagnostics/telemetry_ring_buffer.gd")
 const WatchdogScript = preload("res://systems/diagnostics/freeze_watchdog.gd")
 const NpcAuditorScript = preload("res://systems/diagnostics/npc_auditor.gd")
+const SystemProbeScript = preload("res://systems/diagnostics/system_probe.gd")
+const PerfTrackerScript = preload("res://systems/diagnostics/performance_tracker.gd")
+const LatencyProbeScript = preload("res://systems/diagnostics/latency_probe.gd")
 
 # --- Configuration ---------------------------------------------------------
 @export var session_root: String = "user://diagnostic_logs"
@@ -42,6 +45,25 @@ const NpcAuditorScript = preload("res://systems/diagnostics/npc_auditor.gd")
 @export var enable_engine_logger: bool = true
 @export var collect_npcs_in_state: bool = true
 
+# Diagnostics mode gating. Garden Engine builds set default_enabled = false so the launcher
+# decides: it passes the GARDEN_DIAGNOSTICS=1 environment variable (or --garden-diagnostics)
+# when the user turns Diagnostics mode on. This standalone project defaults to enabled.
+@export var default_enabled: bool = true
+
+# FPS performance logging.
+@export var perf_sample_interval: float = 5.0
+
+# Internet latency probe (TCP connect time). No data is uploaded; hosts are configurable.
+@export var enable_latency_probe: bool = true
+@export var latency_interval: float = 15.0
+@export var latency_timeout_ms: int = 1500
+@export var latency_warn_ms: float = 200.0
+@export var latency_alert_cooldown: float = 60.0
+@export var latency_targets: Array = [
+	{"label": "cloudflare", "host": "1.1.1.1", "port": 53},
+	{"label": "google", "host": "8.8.8.8", "port": 53},
+]
+
 # --- Runtime ---------------------------------------------------------------
 var session_dir: String = ""
 var writer = null
@@ -49,7 +71,17 @@ var engine_logger = null
 var ring = null
 var dedup = null
 var watchdog = null
+var perf = null
+var latency = null
 
+var _disabled: bool = false
+var _perf_timer: float = 0.0
+var _last_ping_ms: float = -1.0
+var _last_ping_target: String = ""
+var _ping_samples: int = 0
+var _ping_failures: int = 0
+var _ping_ok_ms_sum: float = 0.0
+var _last_latency_alert_msec: int = -1000000
 var _session_start_msec: int = 0
 var _shutting_down: bool = false
 var _headless: bool = false
@@ -68,6 +100,12 @@ var _nearby_npc_error_count: int = 0
 
 
 func _ready() -> void:
+	if not _diagnostics_enabled():
+		_disabled = true
+		set_process(false)
+		set_process_unhandled_input(false)
+		return
+
 	var env_root := OS.get_environment("GARDEN_DIAG_SESSION_ROOT")
 	if env_root != "":
 		session_root = env_root
@@ -80,7 +118,12 @@ func _ready() -> void:
 	writer.start()
 	ring = RingScript.new(ring_capacity)
 	dedup = DedupScript.new()
+	perf = PerfTrackerScript.new()
+	perf.hitch_ms = frame_hitch_ms
 	_setup_default_keybind()
+
+	var system_info: Dictionary = SystemProbeScript.collect()
+	writer.post_text(session_dir.path_join("system_info.json"), JSON.stringify(system_info, "	"))
 
 	if enable_engine_logger:
 		engine_logger = LoggerScript.new()
@@ -93,6 +136,10 @@ func _ready() -> void:
 		watchdog.on_freeze = _on_main_thread_freeze
 		watchdog.start()
 
+	latency = LatencyProbeScript.new()
+	if enable_latency_probe:
+		latency.start(latency_targets, latency_interval, latency_timeout_ms)
+
 	log_event("SYSTEM", "SESSION_START", {
 		"engine_version": Engine.get_version_info(),
 		"os": OS.get_name(),
@@ -100,6 +147,8 @@ func _ready() -> void:
 		"project": ProjectSettings.get_setting("application/config/name", ""),
 		"headless": _headless,
 		"session_dir": session_dir,
+		"system_info_file": session_dir.path_join("system_info.json"),
+		"system": system_info,
 		"config": {
 			"auto_screenshot_interval": auto_screenshot_interval,
 			"npc_scan_interval": npc_scan_interval,
@@ -112,12 +161,36 @@ func _ready() -> void:
 			"frame_hitch_ms": frame_hitch_ms,
 			"freeze_threshold_ms": freeze_threshold_ms,
 			"use_jpg_for_auto": use_jpg_for_auto,
+			"perf_sample_interval": perf_sample_interval,
+			"latency_probe": enable_latency_probe,
+			"latency_interval": latency_interval,
+			"latency_targets": latency_targets,
 		},
 	})
 
 
+## Diagnostics mode gate: GARDEN_DIAGNOSTICS env var (launcher), then CLI flags, then the
+## build default. Accepts "0"/"false"/"off" to disable, anything else to enable.
+func _diagnostics_enabled() -> bool:
+	var env := OS.get_environment("GARDEN_DIAGNOSTICS")
+	if env != "":
+		var value := env.to_lower()
+		return value != "0" and value != "false" and value != "off"
+	for args in [OS.get_cmdline_args(), OS.get_cmdline_user_args()]:
+		for arg in args:
+			if arg == "--garden-diagnostics":
+				return true
+			if arg == "--no-garden-diagnostics":
+				return false
+	return default_enabled
+
+
+func is_enabled() -> bool:
+	return not _disabled
+
+
 func _process(delta: float) -> void:
-	if _shutting_down or writer == null:
+	if _disabled or _shutting_down or writer == null:
 		return
 	if watchdog != null:
 		watchdog.beat()
@@ -125,6 +198,17 @@ func _process(delta: float) -> void:
 	_frame_ms = delta * 1000.0
 	_frames_processed += 1
 	var now_ms := Time.get_ticks_msec()
+
+	if perf != null:
+		perf.hitch_ms = frame_hitch_ms
+		perf.track(_frame_ms)
+
+	_drain_latency(now_ms)
+
+	_perf_timer += delta
+	if _perf_timer >= maxf(0.05, perf_sample_interval):
+		_perf_timer = 0.0
+		_flush_perf_sample()
 
 	# Frame hitch detection (skip the first few startup frames).
 	if _frames_processed > 5 and _frame_ms > frame_hitch_ms:
@@ -158,6 +242,8 @@ func _process(delta: float) -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	if _disabled:
+		return
 	if event.is_action_pressed(snapshot_action):
 		trigger_snapshot("manual", true)
 
@@ -360,7 +446,86 @@ func _performance_dict() -> Dictionary:
 		"vram_mb": snappedf(Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED) / 1048576.0, 0.1),
 		"draw_calls": int(Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)),
 		"active_objects": int(Performance.get_monitor(Performance.OBJECT_COUNT)),
+		"ping_ms": snappedf(_last_ping_ms, 0.01),
 	}
+
+
+# ---------------------------------------------------------------------------
+# FPS performance logging
+# ---------------------------------------------------------------------------
+
+func _flush_perf_sample() -> void:
+	if perf == null or writer == null:
+		return
+	var sample: Dictionary = perf.take_interval({
+		"vram_mb": snappedf(Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED) / 1048576.0, 0.1),
+		"ram_mb": snappedf(Performance.get_monitor(Performance.MEMORY_STATIC) / 1048576.0, 0.1),
+		"draw_calls": int(Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)),
+		"active_objects": int(Performance.get_monitor(Performance.OBJECT_COUNT)),
+		"cell": _current_cell(),
+		"npc_count": _nearby_npc_count,
+		"ping_ms": snappedf(_last_ping_ms, 0.01),
+	})
+	if not sample.is_empty():
+		writer.append("performance.jsonl", JSON.stringify(sample))
+
+
+# ---------------------------------------------------------------------------
+# Internet latency probe
+# ---------------------------------------------------------------------------
+
+## (Re)start the latency probe with explicit targets. Used by tests and by hosts that want
+## to point the probe at a game server instead of the defaults.
+func start_latency_probe(p_targets: Array = [], p_interval_s: float = -1.0, p_timeout_ms: int = -1) -> void:
+	if p_interval_s > 0.0:
+		latency_interval = p_interval_s
+	if p_timeout_ms > 0:
+		latency_timeout_ms = p_timeout_ms
+	var use_targets: Array = p_targets if not p_targets.is_empty() else latency_targets
+	if latency == null:
+		latency = LatencyProbeScript.new()
+	latency.start(use_targets, latency_interval, latency_timeout_ms)
+
+
+func _drain_latency(now_ms: int) -> void:
+	if latency == null or writer == null:
+		return
+	var results: Array = latency.poll_results()
+	for r in results:
+		_handle_latency_result(r, now_ms)
+
+
+func _handle_latency_result(r: Dictionary, now_ms: int) -> void:
+	var ok: bool = bool(r.get("ok", false))
+	var ms: float = float(r.get("ms", -1.0))
+	var target: String = str(r.get("target", ""))
+	_ping_samples += 1
+	if ok:
+		_ping_ok_ms_sum += ms
+		_last_ping_ms = ms
+		_last_ping_target = target
+	else:
+		_ping_failures += 1
+
+	writer.append("network.jsonl", JSON.stringify(r))
+
+	var bad: bool = (not ok) or ms > latency_warn_ms
+	if bad and now_ms - _last_latency_alert_msec >= int(maxf(0.0, latency_alert_cooldown) * 1000.0):
+		_last_latency_alert_msec = now_ms
+		var payload := {
+			"target": target,
+			"host": r.get("host", ""),
+			"port": r.get("port", 0),
+			"ms": ms,
+			"warn_ms": latency_warn_ms,
+			"suppressed_count": 0,
+		}
+		if not ok:
+			payload["reason"] = r.get("reason", "connect_failed")
+		var code: String = "LATENCY_HIGH" if ok else "LATENCY_FAILED"
+		var event := _make_event("NET", code, payload, "WARN")
+		var key := "NET|%s|%s" % [code, target]
+		_emit_many(dedup.submit(key, event, now_ms, _dedup_window_ms()))
 
 
 # ---------------------------------------------------------------------------
@@ -383,6 +548,8 @@ func _push_telemetry() -> void:
 		"cell": _current_cell(),
 		"npc_count": _nearby_npc_count,
 		"npc_errors": _nearby_npc_error_count,
+		"ping_ms": snappedf(_last_ping_ms, 0.01),
+		"ping_target": _last_ping_target,
 	})
 
 
@@ -538,14 +705,36 @@ func shutdown() -> void:
 		watchdog.stop()
 		watchdog = null
 
+	if latency != null:
+		latency.stop()
+		_drain_latency(Time.get_ticks_msec())
+		latency = null
+
 	if engine_logger != null:
 		OS.remove_logger(engine_logger)
 		_drain_engine_errors(Time.get_ticks_msec())
 		engine_logger = null
 
 	if writer != null:
+		var duration_s: float = (Time.get_ticks_msec() - _session_start_msec) / 1000.0
+		if perf != null:
+			var extra := {}
+			if _ping_samples > 0:
+				var ok_count: int = maxi(1, _ping_samples - _ping_failures)
+				extra["ping"] = {
+					"samples": _ping_samples,
+					"failures": _ping_failures,
+					"avg_ok_ms": snappedf(_ping_ok_ms_sum / ok_count, 0.1),
+					"last_ms": snappedf(_last_ping_ms, 0.01),
+					"last_target": _last_ping_target,
+				}
+			var summary: Dictionary = perf.summary(duration_s, extra)
+			summary["timestamp"] = Time.get_datetime_string_from_system()
+			writer.post_text(session_dir.path_join("performance_summary.json"), JSON.stringify(summary, "	"))
+			log_event("PERF", "SESSION_SUMMARY", summary)
+
 		log_event("SYSTEM", "SESSION_END", {
-			"duration_s": snappedf((Time.get_ticks_msec() - _session_start_msec) / 1000.0, 0.1),
+			"duration_s": snappedf(duration_s, 0.1),
 			"frames": Engine.get_process_frames(),
 			"freeze_dumps": _freeze_dump_counter,
 		})

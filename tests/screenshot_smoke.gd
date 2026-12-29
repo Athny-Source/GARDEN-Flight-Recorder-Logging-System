@@ -28,6 +28,7 @@ func _ready() -> void:
 	GardenDiagnostics.flush_interval = 0.1
 	GardenDiagnostics.flush_bytes = 1
 	GardenDiagnostics.auto_screenshot_interval = 0.4
+	GardenDiagnostics.perf_sample_interval = 0.4
 	await get_tree().create_timer(1.4).timeout
 	GardenDiagnostics.trigger_snapshot("manual", true, "smoke")
 	await get_tree().create_timer(1.0).timeout
@@ -47,6 +48,13 @@ func _ready() -> void:
 	_check("periodic JPG snapshot written", not jpgs.is_empty(), str(files))
 	_check("manual lossless PNG written", not pngs.is_empty(), str(files))
 	_check("state JSON written for both", jsons.size() >= 2, "n=%d" % jsons.size())
+
+	var sys_info := _parse_json(_read_text(dir.path_join("system_info.json")))
+	var gpu: Dictionary = sys_info.get("gpu", {})
+	_check("system_info.json records the real GPU adapter in windowed mode",
+		str(gpu.get("adapter_name", "")) != "" and not str(gpu.get("adapter_name", "")).begins_with("headless"),
+		str(gpu))
+	_check("performance.jsonl written", _read_text(dir.path_join("performance.jsonl")) != "")
 
 	for f in jpgs:
 		var p: String = dir.path_join("snapshots").path_join(str(f))

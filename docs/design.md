@@ -33,13 +33,22 @@ Components:
 | `telemetry_ring_buffer.gd` | `TelemetryRingBuffer` | Mutex-protected ring of dictionaries, capacity 60. |
 | `freeze_watchdog.gd` | `FreezeWatchdog` | Heartbeat watchdog thread and one-shot freeze callback. |
 | `npc_auditor.gd` | `NpcAuditor` | Static `inspect()` and `scan()` over the `npcs` group. |
+| `system_probe.gd` | `SystemProbe` | One-shot PC specs collection (OS, CPU, memory, GPU, display, engine). |
+| `performance_tracker.gd` | `PerformanceTracker` | Frame-time accumulator, interval samples, histogram summary. |
+| `latency_probe.gd` | `LatencyProbe` | Background TCP-connect latency thread with queued results. |
+
+Diagnostics mode gate: `GardenDiagnostics._ready()` returns early (no logger, no watchdog, no files, `_process` off) unless `_diagnostics_enabled()` is true. Order: `GARDEN_DIAGNOSTICS` env var (`0`/`false`/`off` disable, anything else enables), then `--garden-diagnostics` / `--no-garden-diagnostics` in engine or user args, then `default_enabled` (true in this standalone repo, false in the Garden Engine build so the launcher switch controls it). `is_enabled()` exposes the state.
 
 ## 3. Session directory
 
 ```
 user://diagnostic_logs/session_YYYY-MM-DD_HH-MM-SS/     (suffix _2, _3 on collision)
+├── system_info.json      PC specs snapshot (OS, CPU, RAM, GPU, display, engine)
 ├── events.jsonl          machine-readable event stream, one JSON object per line
 ├── session.log           human-readable mirror, one formatted line per event
+├── performance.jsonl     FPS/performance sample per perf_sample_interval
+├── performance_summary.json  end-of-session FPS stats, hitch counts, ping block
+├── network.jsonl         latency probe results per target
 ├── npc_errors.jsonl      dedicated actor anomaly stream (created on first record)
 ├── ring_dumps/
 │   ├── dump_0001_143105.json     event or manual ring dump (60 entries)
@@ -71,6 +80,8 @@ Categories and levels in use:
 | `ENGINE_ERR` | ERROR | `ERROR`, `SCRIPT_ERROR` | Logger type 0 / 2 |
 | `ENGINE_WARN` | WARN | `WARNING`, `SHADER_ERROR` | Logger type 1 / 3 |
 | `PERF` | WARN | `FRAME_HITCH` | `_process` delta over `frame_hitch_ms` |
+| `PERF` | INFO | `SESSION_SUMMARY` | end-of-session performance summary |
+| `NET` | WARN | `LATENCY_HIGH`, `LATENCY_FAILED` | latency probe result over `latency_warn_ms` or failed, with alert cooldown |
 | `NPC_ERROR` | ERROR | `<editor_id>` | NPC audit |
 | `SNAPSHOT` | INFO | `AUTO`, `EVENT`, `MANUAL` | `trigger_snapshot` |
 
@@ -121,7 +132,63 @@ Deduplicated repeats produce a summary entry with the same `cat`, `code` and `le
 {"timestamp":"2026-12-29T14:31:05","trigger":"freeze","freeze_ms":3042,"entries":[{"ts":"...","frame":18420,"fps":58.0,"frame_time_ms":17.24,"ram_mb":1420.0,"vram_mb":2810.0,"pos":[12.4,1.8,-44.2],"cell":"Vault111Int","npc_count":4,"npc_errors":1}]}
 ```
 
-A telemetry entry is pushed every `ring_interval` (1 s) with: `ts`, `frame`, `fps`, `frame_time_ms`, `ram_mb`, `vram_mb`, `pos`, `cell`, `npc_count`, `npc_errors`. `events.jsonl` freezes carry `data.freeze_ms`, `data.threshold_ms`, `data.ring_dump`, `data.ring_entries`, `data.last_entry`.
+A telemetry entry is pushed every `ring_interval` (1 s) with: `ts`, `frame`, `fps`, `frame_time_ms`, `ram_mb`, `vram_mb`, `pos`, `cell`, `npc_count`, `npc_errors`, `ping_ms`, `ping_target`. `events.jsonl` freezes carry `data.freeze_ms`, `data.threshold_ms`, `data.ring_dump`, `data.ring_entries`, `data.last_entry`.
+
+### system_info.json
+
+Collected once in `_ready()` by `SystemProbe.collect()`, written to `system_info.json` and embedded in `SESSION_START.data.system`:
+
+```json
+{
+  "timestamp": "2026-12-29T06:44:22",
+  "engine": {"version": "4.8.stable", "hash": "...", "major": 4, "minor": 8, "patch": 0, "string": "4.8-stable (official)"},
+  "project": {"name": "GARDEN Flight Recorder", "version": ""},
+  "os": {"name": "Linux", "version": "44", "distribution": "Nobara", "kernel": "", "architecture": "x86_64", "locale": "en_GB", "timezone": "GMT", "debug_build": true},
+  "cpu": {"model": "Intel(R) Core(TM) i7-14700K", "logical_cores": 28},
+  "memory": {"total_mb": 64051.9, "free_mb": 21091.8, "available_mb": 25496.3},
+  "gpu": {"adapter_name": "NVIDIA GeForce RTX 4070", "adapter_vendor": "NVIDIA", "adapter_api_version": "1.4.357", "rendering_method": "forward_plus", "rendering_driver": "vulkan", "video_mem_used_mb": 0.0},
+  "display": {"server": "X11", "screen_width": 3840, "screen_height": 2160, "window_width": 480, "window_height": 270}
+}
+```
+
+No username, hostname, MAC or public IP is collected. `kernel` stays empty on Godot versions without `OS.get_kernel_version()`; `adapter_name` is `"headless (no renderer)"` in headless runs.
+
+### performance.jsonl
+
+`_process` feeds every frame into `PerformanceTracker.track(delta_ms)`. Every `perf_sample_interval` seconds one line is appended:
+
+```json
+{"ts":"2026-12-29T06:44:22","frame":47,"interval_s":0.41,"frames":48,"fps_avg":118.4,"fps_min":24.3,"frame_time_avg_ms":8.45,"frame_time_max_ms":41.08,"hitch_count":0,"vram_mb":16.8,"ram_mb":69.3,"draw_calls":2,"active_objects":1568,"cell":"UNKNOWN","npc_count":0,"ping_ms":33.82}
+```
+
+`hitch_count` counts frames over the current `frame_hitch_ms`.
+
+### performance_summary.json
+
+Written at shutdown and logged as `PERF SESSION_SUMMARY`:
+
+```json
+{
+  "duration_s": 12.4, "frames": 1450,
+  "fps_avg": 116.9, "fps_1pct_low": 58.8, "fps_min": 24.3,
+  "frame_time_avg_ms": 8.55, "frame_time_p99_ms": 17.0, "frame_time_worst_ms": 41.1,
+  "hitches_over_50ms": 0, "hitches_over_250ms": 0, "hitches_over_1000ms": 0,
+  "hitch_threshold_ms": 50.0,
+  "ping": {"samples": 4, "failures": 0, "avg_ok_ms": 33.9, "last_ms": 33.82, "last_target": "google"},
+  "timestamp": "2026-12-29T06:44:35"
+}
+```
+
+`fps_1pct_low` comes from a 0.5 ms frame-time histogram (500 buckets up to 250 ms plus an overflow bucket): the 99th percentile frame time is looked up and converted with 1000 / p99. When the 99th percentile falls in the overflow bucket the worst frame time is used.
+
+### network.jsonl
+
+One line per target per probe round:
+
+```json
+{"ts":"2026-12-29T06:44:22","target":"cloudflare","host":"1.1.1.1","port":53,"ok":true,"ms":33.98,"reason":""}
+{"ts":"2026-12-29T06:44:22","target":"probe_dead","host":"127.0.0.1","port":1,"ok":false,"ms":-1.0,"reason":"connect_failed"}
+```
 
 ## 5. Deduplication (`ErrorDeduplicator`)
 
@@ -169,14 +236,30 @@ Every audit tick records `npc_count` and `npc_errors` for telemetry. Actors with
 
 `_on_main_thread_freeze` runs on the watchdog thread and only uses thread-safe pieces: `ring.snapshot()`, `JSON.stringify`, `writer.write_text_now`, `writer.append_now`. It writes `ring_dumps/freeze_NNNN_HHMMSS.json`, appends the `MAIN_THREAD_FREEZE` CRITICAL event to `events.jsonl` and a matching line to `session.log`, and uses the last ring entry's frame number because the scene tree must not be touched.
 
+## 9a. FPS performance logging (`PerformanceTracker`)
+
+Every `_process` frame calls `perf.track(delta_ms)`. The tracker keeps session totals (frames, time, worst frame, counts over 50/250/1000 ms, 0.5 ms histogram with 500 buckets + overflow) and interval accumulators. Every `perf_sample_interval` (5 s) `take_interval()` returns one `performance.jsonl` sample with `frames`, `fps_avg = frames / interval_s`, `fps_min = 1000 / max_frame_ms`, frame time avg/max, `hitch_count` (frames over `frame_hitch_ms`) plus `vram_mb`, `ram_mb`, `draw_calls`, `active_objects`, `cell`, `npc_count`, `ping_ms` and resets interval state. At shutdown `summary(duration_s)` produces `performance_summary.json` and a `PERF SESSION_SUMMARY` event; `fps_1pct_low` is derived from the histogram's 99th percentile frame time.
+
+Cost per frame: a handful of floating-point ops and one histogram increment on the main thread. No allocation, no I/O.
+
+## 9b. Internet latency probe (`LatencyProbe`)
+
+A dedicated `Thread` connects to each configured target with `StreamPeerTCP` every `latency_interval` (15 s). For each target it measures the time from `connect_to_host()` to `STATUS_CONNECTED` (this is a TCP handshake time, not ICMP echo; DNS resolution is included for hostname targets). The polling loop sleeps 1 ms per iteration and exits immediately on timeout (`latency_timeout_ms`) or on `stop()`, so reconfiguring or shutting down does not wait for a slow target.
+
+Results are queued under a mutex and drained on the main thread (`poll_results()`), where `_handle_latency_result()` appends them to `network.jsonl`, updates `_last_ping_ms` / `_last_ping_target` (latest successful ms, `-1` when none), and emits `NET LATENCY_HIGH` (ok but above `latency_warn_ms`) or `NET LATENCY_FAILED` (connect failed, timed out or refused) as WARN events with dedup and a separate `latency_alert_cooldown` (60 s). Slow targets are not allowed to block the main thread or the writer.
+
+Privacy: the probe only opens TCP connections to configured `{label, host, port}` targets and stores host, port, connect time and outcome. No payload is sent, nothing is uploaded. In the Garden Engine build the default targets can be replaced with the GAME server so the latency figures reflect the real session path.
+
 ## 10. Shutdown order
 
 `_exit_tree()` calls `shutdown()` (idempotent):
 
 1. Stop the watchdog and join its thread (prevents a freeze dump during teardown).
-2. `OS.remove_logger(engine_logger)`, then drain any last queued errors into the logs; drop the logger reference.
-3. Append `SESSION_END` (duration, frames, freeze dump count).
-4. Force-flush the writer, mark it stopping, wake it, and join the worker thread. All queued tasks complete first.
+2. Stop the latency probe and drain its final results.
+3. `OS.remove_logger(engine_logger)`, then drain any last queued errors into the logs; drop the logger reference.
+4. Write `performance_summary.json` and log `PERF SESSION_SUMMARY`.
+5. Append `SESSION_END` (duration, frames, freeze dump count).
+6. Force-flush the writer, mark it stopping, wake it, and join the worker thread. All queued tasks complete first.
 
 ## 11. Integration checklist for Garden Engine
 
@@ -203,15 +286,21 @@ Optional SQLite (WAL) extension: if 2+ hour sessions make JSONL awkward, add a w
 | F10 saves lossless PNG + state dump + 60-second ring dump | `test_snapshots_headless` and `test_hitch_and_freeze` (manual JSON, reason, ring dump file, headless image_error); `screenshot_smoke` for real PNG; F10 binding in `_setup_default_keybind` |
 | `push_error()` loop logs once, suppresses 5 s, emits `suppressed_count` summary | `test_deduplication` (25 calls -> 1 entry + summary with `suppressed_count: 24`, session.log has 2 lines) |
 | Test NPC with null mesh or `y = -600` triggers `NPC_ERROR` in `npc_errors.jsonl` and an event snapshot | `test_npc_audit` (BrokenBot `NO_RENDERABLE_MESHES`, FellBot `FELL_THROUGH_WORLD`, GoodBot clean, event snapshot lists 3 NPCs); demo run reproduces both |
-| Clean exit removes the `Logger`, joins the watchdog, flushes buffers, writes `SESSION_END`, no crash | `test_shutdown` (39th check group, writer drained, watchdog null, logger null, idempotent) and exit code 0 |
+| Clean exit removes the `Logger`, joins the watchdog, flushes buffers, writes `SESSION_END`, no crash | `test_shutdown` (writer drained, watchdog/latency null, logger null, performance_summary written, idempotent) and exit code 0 |
+| PC specs are recorded once per session | `test_system_info` (os/cpu/memory/gpu/display/engine keys, real CPU model and cores, RAM total, adapter + driver, embedded in `SESSION_START`); `screenshot_smoke` checks the real NVIDIA adapter in windowed mode |
+| FPS performance is logged periodically and summarised at exit | `test_performance_logging` (performance.jsonl samples with interval, frames, fps, hitch count and machine fields); `test_shutdown` (performance_summary.json keys, ping block, PERF SESSION_SUMMARY event) |
+| Internet latency is probed without blocking the main thread | `test_latency_probe` (local TCP listener measured ok, refused port reported failed, latest ping in ring telemetry, NET LATENCY_FAILED event) |
+| Diagnostics mode gate | Manual check: `GARDEN_DIAGNOSTICS=0` creates no session folder (0 files in session root) |
 
 ## 13. Verified runs
 
 Environment: Godot 4.8.stable.official.6b1d9928d, Nobara Linux, Vulkan Forward+, RTX 4070.
 
-- `tests/run_tests.sh --no-visual`: 39 passed, 0 failed.
-- Windowed `tests/screenshot_smoke.tscn` at 480x270: 5 auto JPGs (5664 bytes each) and one manual PNG (5476 bytes) with correct magic bytes, all paired state JSONs without `image_error`.
+- `tests/run_tests.sh --no-visual`: 60 passed, 0 failed.
+- Windowed `tests/screenshot_smoke.tscn` at 480x270: 5 auto JPGs (5664 bytes each) and one manual PNG with correct magic bytes, all paired state JSONs without `image_error`; `system_info.json` recorded `NVIDIA GeForce RTX 4070` (vulkan, forward_plus); `performance.jsonl` written.
+- Live sample at 480x270 on the RTX 4070: `fps_avg` 118.4, `fps_min` 24.3, `frame_time_max_ms` 41.08; latency probe measured 33.98 ms (cloudflare) and 33.82 ms (google).
 - Demo (`demo/demo.tscn`, `--quit-after 1400`): `events.jsonl` contains `SESSION_START`, `FRAME_HITCH`, `NPC_ERROR BrokenBot`, `NPC_ERROR FellBot`, `SNAPSHOT AUTO`, `SNAPSHOT EVENT`, `SESSION_END`; `npc_errors.jsonl` has both broken actors; exit code 0.
+- Gate check: `GARDEN_DIAGNOSTICS=0` produced 0 files under the session root.
 
 ## 14. Limits and notes
 
@@ -221,3 +310,7 @@ Environment: Godot 4.8.stable.official.6b1d9928d, Nobara Linux, Vulkan Forward+,
 - The watchdog is a GDScript thread: a native crash or engine deadlock in the render thread is outside its reach; use the optional C++ hook or minidump tooling for those.
 - Frame-hitch detection is based on `_process` delta; the first 5 frames are ignored to skip startup shader warmup noise only partially (a long first warmup frame can still log one hitch, which is desirable evidence).
 - Actor metadata names are conventions (`form_id`, `editor_id`, `current_ai_package`, `papyrus_errors`, `current_cell`); adapt them in one place if the game uses different ones.
+- Headless runs report `gpu.adapter_name = "headless (no renderer)"`, empty vendor and API version, and zero VRAM; windowed runs report the real adapter.
+- `kernel` is only filled on Godot builds that expose `OS.get_kernel_version()`; otherwise it stays empty.
+- Latency is TCP connect time (1 ms polling resolution), not ICMP ping, so it reflects reachability and handshake latency to a real service port. Defaults are public DNS ports; point `latency_targets` at the GARDEN game server for gameplay-relevant numbers. Probes stop immediately on shutdown and are disabled when `enable_latency_probe` is false.
+- First frames after load can contain startup stalls; they are counted in `frame_time_worst_ms` and `hitches_over_*` and therefore lower `fps_min` / `fps_avg` on very short sessions. Use `performance.jsonl` intervals to separate load from gameplay.
