@@ -32,6 +32,9 @@ func _ready() -> void:
 	await get_tree().create_timer(1.4).timeout
 	GardenDiagnostics.trigger_snapshot("manual", true, "smoke")
 	await get_tree().create_timer(1.0).timeout
+	# Stop periodic snapshots and let the writer finish any in-flight image before inspecting.
+	GardenDiagnostics.auto_screenshot_interval = 100000.0
+	await get_tree().create_timer(0.5).timeout
 
 	var files := _list_files(dir.path_join("snapshots"))
 	var jpgs: Array = []
