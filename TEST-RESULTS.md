@@ -105,6 +105,38 @@ In-game tests of the G.A.R.D.E.N: Flight Recorder & Logging System inside Garden
 - Test artifacts live in `/home/athny/.hermes/cache/scratch/gfr/garden_play/` (sessions,
   Godot logs, walk screenshots) and are not committed.
 
+### 5. Fresh save, diagnostics with Garden auto-detection (300 s walk)
+
+Existing saves were moved aside (`saves_backup_before_new_test_091747` in the user data
+folder) so this was a brand-new save: New Game intro, prewar scene, scripted walk.
+
+| Metric | Value |
+| --- | --- |
+| Game scene timer advance | 267.1 s of 300 s wall (89.0 %) |
+| FrameStalls >100 ms | 70 (mean 350.8 ms, median 157.2 ms, p90 865.0 ms, max 1714.7 ms) |
+| >250 ms / >500 ms | 26 / 13 |
+| Session | 471.1 s, 10115 frames, clean_exit true |
+| Performance summary | fps_avg 21.5, fps_1pct_low 7.4, frame avg 46.56 ms, worst 9859.2 ms; hitches >50/250/1000 ms: 1176 / 62 / 19 |
+| Snapshots | 23 auto, 14 event, 1 manual, 1 asset audit |
+| Snapshot state collection | avg 0.25 ms, max 0.54 ms |
+| Diagnostics self-cost | avg 42.2 us/frame, max 1578 us |
+| Cell | `0A801E:Fallout4.esm` (from `WorldspaceStreamer/Cell` meta `fo4_cell_form_key`; root meta absent) |
+| Nearby NPCs | 18 actors found via `actors` fallback (spouse female/male, Rosa, Rosa son, Mr Smith, Codsworth, ...) with names, form keys, distance, alive, mesh_count |
+| Asset audit | 17,562 nodes, 3,372 meshes, 4 NULL_MESH doors, 8 audio players without stream |
+| Frozen stalls observed | 4 (3177-3399 ms) |
+
+Notes from this run:
+
+- Cell fallback and actor fallback both worked; `npc_errors.jsonl` was created for the
+  first time in an in-game run.
+- That first `npc_errors.jsonl` run flooded: all 18 Garden actors were flagged
+  `NO_RENDERABLE_MESHES` on every scan (3199 rows) because Garden logic actors in the
+  `actors` group have no local `MeshInstance3D` (visual puppets are decoupled). Fixed
+  after the run: `NO_RENDERABLE_MESHES` is only raised for non-Garden actors, `mesh_count`
+  is always reported, and `npc_errors.jsonl` writes at most one row per actor+error
+  signature per 30 s (serialised on the writer thread). Tests 118 passed; not re-run in
+  game after that fix.
+
 ## Overall performance impact
 
 With current defaults (20 s auto snapshots, event backoff, 2560 px snapshot cap):
@@ -151,12 +183,8 @@ Evidence from the in-game runs:
   self-overhead (`diag_overhead`, `diag_frame_avg_us`), no placeholder values, and
   `GARDEN_DIAGNOSTICS=0` writes nothing.
 
-Still needed from the game for full NPC/crash coverage:
-
-- Add spawned actors to the `npcs` group and the player to `player` (currently the prewar
-  scene has neither, so `npc_errors.jsonl` is not written and `nearby_npcs` is empty).
-- Set `get_tree().root.set_meta("current_cell", ...)` (currently `cell` is `UNKNOWN`;
-  `scene` carries `res://scenes/play/sanctuary_prewar.tscn` as a fallback).
-- Native C++ crashes outside the managed runtime cannot be caught in-process; the
-  last-breath marker and freeze dumps cover script/C#/main-thread hangs and clean-exit
-  detection, not segfaults in the renderer.
+NPC and cell coverage no longer depend on game-side hooks: Garden Engine actors are found
+via the `actors`/`creatures` groups with the game's own metadata, and the cell is read
+from `WorldspaceStreamer/Cell` (`fo4_cell_form_key`). Still outside in-process reach:
+native C++ crashes in the renderer; the last-breath marker and freeze dumps cover
+script/C#/main-thread hangs and clean-exit detection, not segfaults.

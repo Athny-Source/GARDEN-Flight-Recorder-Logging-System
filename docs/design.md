@@ -350,7 +350,7 @@ Optional SQLite (WAL) extension: if 2+ hour sessions make JSONL awkward, add a w
 
 Environment: Godot 4.8.stable.official.6b1d9928d, Nobara Linux, Vulkan Forward+, RTX 4070.
 
-- `tests/run_tests.sh --no-visual`: 114 passed, 0 failed.
+- `tests/run_tests.sh --no-visual`: 118 passed, 0 failed.
 - Windowed `tests/screenshot_smoke.tscn` at 480x270: 5 auto JPGs and one manual PNG with correct magic bytes, all paired state JSONs without `image_error`; `system_info.json` recorded `NVIDIA GeForce RTX 4070` (vulkan, forward_plus); `performance.jsonl` written; smoke passed twice.
 - Live sample at 480x270 on the RTX 4070: `fps_avg` 118.4, `fps_min` 24.3, `frame_time_max_ms` 41.08; latency probe measured 33.98 ms (cloudflare) and 33.82 ms (google); `system_info.json` carries settings, audio, `gpu.driver_info: ["i915", ""]` (Mesa probe on this run) and DPI 96.
 - Demo (`demo/demo.tscn`, `--quit-after 1400`): `events.jsonl` contains `SESSION_START`, `FRAME_HITCH`, `NPC_ERROR BrokenBot`, `NPC_ERROR FellBot`, `SNAPSHOT AUTO`, `SNAPSHOT EVENT`, `SESSION_END`; `npc_errors.jsonl` has both broken actors; exit code 0.

@@ -54,7 +54,12 @@ static func inspect(npc: Node3D, distance: float) -> Dictionary:
 			errors.append("NULL_MESH_ON_%s" % mi.name)
 		elif mi.get_active_material(0) == null:
 			errors.append("MISSING_MATERIAL_ON_%s" % mi.name)
-	if mesh_count == 0:
+	# Garden Engine decouples logic actor nodes (in the "actors" group) from rendered
+	# puppets, so a Garden actor can legitimately have no MeshInstance3D under it. Only
+	# flag NO_RENDERABLE_MESHES for generic hosts, but always report mesh_count.
+	var garden_actor: bool = npc.has_meta("fo4_base_form_key") or npc.has_meta("fo4_marker") \
+		or npc.has_meta("fo4_resolved_npc_key") or npc.has_meta("fo4_base_name")
+	if mesh_count == 0 and not garden_actor:
 		errors.append("NO_RENDERABLE_MESHES")
 
 	# 4. Engine / Fallout 4 actor metadata.
@@ -74,6 +79,7 @@ static func inspect(npc: Node3D, distance: float) -> Dictionary:
 		"distance_m": snappedf(distance, 0.01),
 		"position": safe_pos,
 		"ai_package": str(npc.get_meta("current_ai_package", "UNKNOWN")),
+		"mesh_count": mesh_count,
 		"alive": bool(alive),
 		"nav_state": nav_state,
 		"errors": errors,

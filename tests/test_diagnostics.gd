@@ -367,6 +367,17 @@ func _test_garden_fallbacks() -> void:
 		if str(entry.get("editor_id", "")) == "NoraPuppet":
 			found = true
 	_check("actors group fallback used when npcs group is empty", found)
+	# Garden logic actors can have no MeshInstance3D under them (visual puppets live
+	# elsewhere); that must not raise NO_RENDERABLE_MESHES, while generic actors still do.
+	var logic_npc := Node3D.new()
+	logic_npc.set_meta("display_name", "GardenLogicActor")
+	logic_npc.set_meta("fo4_base_name", "NoraBase")
+	add_child(logic_npc)
+	var logic_info: Dictionary = NpcAuditor.inspect(logic_npc, 3.0)
+	_check("Garden actor without local meshes reports mesh_count 0 without NO_RENDERABLE_MESHES",
+		int(logic_info.get("mesh_count", -1)) == 0 and not (logic_info.get("errors", []) as Array).has("NO_RENDERABLE_MESHES"),
+		str(logic_info))
+	logic_npc.queue_free()
 	npc.remove_from_group("actors")
 	npc.queue_free()
 	await _wait(0.15)

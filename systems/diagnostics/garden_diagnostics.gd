@@ -148,6 +148,7 @@ var _nearby_npc_error_count: int = 0
 var _snapshot_busy: bool = false
 var _audit_running: bool = false
 var _audit_last_result: Dictionary = {}
+var _npc_error_recent: Dictionary = {}
 var _audio_scan_running: bool = false
 var _last_scene_cache: String = ""
 var _last_cell_cache: String = ""
@@ -952,11 +953,18 @@ func _audit_nearby_npcs(now_ms: int) -> void:
 		if errors.is_empty():
 			continue
 		_nearby_npc_error_count += 1
-		writer.append("npc_errors.jsonl", JSON.stringify({
+		# One npc_errors.jsonl row per actor+error signature per 30 s instead of every
+		# scan interval (a persistent issue on many actors would otherwise flood the file
+		# and the main thread with serialization and disk writes).
+		var sig_key := "%s|%s" % [str(info.get("form_id", info.get("editor_id", ""))), "|".join(errors)]
+		if now_ms - int(_npc_error_recent.get(sig_key, -1000000)) < 30000:
+			continue
+		_npc_error_recent[sig_key] = now_ms
+		writer.append_json("npc_errors.jsonl", {
 			"ts": Time.get_datetime_string_from_system(),
 			"frame": Engine.get_process_frames(),
 			"npc": info,
-		}))
+		})
 		var event := _make_event("NPC_ERROR", str(info.get("editor_id", "")), {
 			"form_id": info.get("form_id", ""),
 			"errors": errors,
