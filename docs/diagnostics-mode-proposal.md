@@ -68,6 +68,7 @@ Zip the `session_YYYY-MM-DD_HH-MM-SS` folder. `events.jsonl` and the ring dumps 
 - Windowed smoke test: real NVIDIA adapter recorded in `system_info.json`, real JPG/PNG snapshots (including the SubViewport downscale path checked by dimensions), `performance.jsonl` written.
 - Live sample on the dev machine: RTX 4070, i7-14700K, 28 logical cores, 64 GB RAM, ping 33.98 ms to Cloudflare and 33.82 ms to Google at the time of the test.
 - Garden Engine run (Godot 4.9 dev fork, installed runtime, C# game project, autoload added for the test and removed afterwards): headless and windowed sessions completed with exit 0 and no GDScript errors. The windowed run captured C# `PushWarning` lines through the native Logger hook, frame hitches, 2560x1440 snapshots from a display-scale 2.0 window (SubViewport downscale path), FPS summary, audio and ping data, and `clean_exit: true`.
+- Live playtest through the Linux launcher (fullscreen 4K, prewar scene, ~3.3 min of scripted walking, window closed mid-session): 439 s session, exit 0, `clean_exit: true`, 2560x1440 snapshots from the 4K frame, 11 main-thread freeze dumps, 4 engine warning groups, 60 ping samples. The playtest led to fixes for wall-clock frame timing and timers (the engine clamps `_process` delta under stalls), event snapshot backoff, watchdog re-arm, and manual snapshot key handling through `_input`.
 - Gate check: `GARDEN_DIAGNOSTICS=0` produces no session folder.
 
 ## Not done yet (launcher side)

@@ -46,6 +46,7 @@ func _ready() -> void:
 	await _test_timings_and_cells()
 	await _test_streaming_scripts_markers()
 	await _test_lastbreath_and_alerts()
+	await _test_event_snapshot_backoff()
 	await _test_input_and_audio_on_snapshot()
 	await _test_npc_audit()
 	await _test_hitch_and_freeze()
@@ -501,7 +502,36 @@ func _test_lastbreath_and_alerts() -> void:
 	_check("performance samples carry 1% low, p99, memory and peaks", ok, str(samples[samples.size() - 1].keys()) if not samples.is_empty() else "no sample")
 
 
+func _test_event_snapshot_backoff() -> void:
+	GardenDiagnostics.event_snapshot_cooldown = 10.0
+	GardenDiagnostics._event_snapshot_next_allowed_msec = 0
+	GardenDiagnostics._event_snapshot_backoff = 1.0
+	var before := _count_snapshots("event")
+	GardenDiagnostics._maybe_event_snapshot("backoff_test")
+	await _wait(0.35)
+	var after1 := _count_snapshots("event")
+	GardenDiagnostics._maybe_event_snapshot("backoff_test")
+	await _wait(0.35)
+	var after2 := _count_snapshots("event")
+	_check("event snapshot triggers once then backs off",
+		after1 == before + 1 and after2 == after1, "before=%d after1=%d after2=%d" % [before, after1, after2])
+	GardenDiagnostics.event_snapshot_cooldown = 0.0
+	GardenDiagnostics._event_snapshot_next_allowed_msec = 0
+	GardenDiagnostics._event_snapshot_backoff = 1.0
+
+
 func _test_input_and_audio_on_snapshot() -> void:
+	# F10 action through _input (the in-game path: autoload now runs before game scripts).
+	var manual_before := _count_snapshots("manual")
+	var f10 := InputEventKey.new()
+	f10.keycode = KEY_F10
+	f10.physical_keycode = KEY_F10
+	f10.pressed = true
+	GardenDiagnostics._input(f10)
+	await _wait(0.5)
+	var manual_after := _count_snapshots("manual")
+	_check("F10 input action triggers a manual snapshot", manual_after == manual_before + 1,
+		"before=%d after=%d" % [manual_before, manual_after])
 	var key := InputEventKey.new()
 	key.keycode = KEY_W
 	key.physical_keycode = KEY_W
@@ -541,6 +571,7 @@ func _test_input_and_audio_on_snapshot() -> void:
 		audio.has("players") and int(audio.get("players", 0)) >= 1 and audio.has("missing_stream") and audio.has("playing"), str(audio))
 	var network: Dictionary = state.get("network", {})
 	_check("snapshot state carries latest network stats", int(network.get("rtt_ms", -1)) == 45, str(network.keys()))
+	_check("snapshot state carries scene path fallback", str(state.get("scene", "")).contains("test_diagnostics"), str(state.get("scene", "")))
 
 	var assets := _parse_jsonl(_read_text(_session("assets.jsonl")))
 	var bad_found := false
@@ -641,6 +672,11 @@ func _test_hitch_and_freeze() -> void:
 		if e.get("code", "") == "MAIN_THREAD_FREEZE":
 			freeze_event = e
 	_check("FRAME_HITCH event logged after a long frame", hitch_found)
+	var hitch_real_ms := 0.0
+	for e in events:
+		if e.get("cat", "") == "PERF" and e.get("code", "") == "FRAME_HITCH":
+			hitch_real_ms = maxf(hitch_real_ms, float(e.get("data", {}).get("frame_time_ms", 0.0)))
+	_check("hitch frame time is wall-clock (>=300ms for the 800ms block)", hitch_real_ms >= 300.0, "max=%.1f" % hitch_real_ms)
 	_check("MAIN_THREAD_FREEZE event logged by watchdog", not freeze_event.is_empty())
 	if not freeze_event.is_empty():
 		_check("MAIN_THREAD_FREEZE is CRITICAL with freeze_ms and ring_dump",
@@ -765,6 +801,14 @@ func _parse_jsonl(text: String) -> Array:
 		if parsed is Dictionary:
 			out.append(parsed)
 	return out
+
+
+func _count_snapshots(prefix: String) -> int:
+	var count := 0
+	for f in _list_files(_session("snapshots")):
+		if str(f).begins_with(prefix + "_") and str(f).ends_with(".json"):
+			count += 1
+	return count
 
 
 func _list_files(dir_path: String) -> Array:

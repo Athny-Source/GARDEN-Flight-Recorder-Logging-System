@@ -88,7 +88,7 @@ Categories and levels in use:
 | `SYSTEM` | CRITICAL | `MAIN_THREAD_FREEZE` | watchdog thread |
 | `ENGINE_ERR` | ERROR | `ERROR`, `SCRIPT_ERROR` | Logger type 0 / 2 |
 | `ENGINE_WARN` | WARN | `WARNING`, `SHADER_ERROR` | Logger type 1 / 3 |
-| `PERF` | WARN | `FRAME_HITCH` | `_process` delta over `frame_hitch_ms` |
+| `PERF` | WARN | `FRAME_HITCH` | wall-clock frame time over `frame_hitch_ms` |
 | `PERF` | INFO | `SESSION_SUMMARY` | end-of-session performance summary |
 | `NET` | WARN | `LATENCY_HIGH`, `LATENCY_FAILED` | latency probe result over `latency_warn_ms` or failed, with alert cooldown |
 | `PERF` | WARN | `SLOW_TIMING`, `MEMORY_HIGH` | load timing over `slow_load_ms`; RAM/VRAM over the configured thresholds |
@@ -243,7 +243,7 @@ Key: engine errors use `file:line|msg` (the Logger fills file/line for runtime e
 | Tag | Trigger | Image | Ring dump | State JSON |
 | --- | --- | --- | --- | --- |
 | `auto` | every `auto_screenshot_interval` (10 s) | JPG 0.85 (`use_jpg_for_auto`) | no | yes |
-| `event` | new unique engine error, frame hitch, NPC audit failure; cooldown `event_snapshot_cooldown` (5 s) | JPG 0.85 | yes | yes |
+| `event` | new unique engine error, frame hitch, NPC audit failure; backoff `event_snapshot_cooldown` (5 s) x1, x2, x4 ... up to `event_snapshot_max_backoff` (8), reset after 60 s quiet | JPG 0.85 | yes | yes |
 | `manual` | F10 (`diag_snapshot`) or `trigger_snapshot("manual", true)` | lossless PNG | yes | yes |
 
 Flow: state JSON is collected synchronously (performance monitors, player position, cell, fresh NPC scan), then the coroutine awaits `RenderingServer.frame_post_draw`. If the rendered frame's longest edge is larger than `snapshot_max_edge` (2560 by default), the frame texture is drawn into a lazily created, otherwise-disabled `SubViewport` (texture rect, stretch scale, linear filter) sized to the capped edge and only that small render target is read back (`_capture_downscaled`, UPDATE_ONCE, two post-draw waits). This avoids a full-resolution GPU-to-CPU copy on 4K/high-DPI windows. Otherwise, or when the downscaled capture yields nothing, `get_viewport().get_texture().get_image()` is used directly (full resolution; `snapshot_max_edge = 0` forces this path). The resulting image size is recorded as `image_size` in the state JSON and the image is posted to the writer together with the state JSON task and the `SNAPSHOT` event. The writer still applies the same max edge before encoding as a safety net. In headless mode the await is skipped, `image_error` is recorded in the state JSON and the event payload, and no image is written.
@@ -351,7 +351,7 @@ Optional SQLite (WAL) extension: if 2+ hour sessions make JSONL awkward, add a w
 
 Environment: Godot 4.8.stable.official.6b1d9928d, Nobara Linux, Vulkan Forward+, RTX 4070.
 
-- `tests/run_tests.sh --no-visual`: 106 passed, 0 failed (two consecutive runs).
+- `tests/run_tests.sh --no-visual`: 110 passed, 0 failed.
 - Windowed `tests/screenshot_smoke.tscn` at 480x270: 5 auto JPGs and one manual PNG with correct magic bytes, all paired state JSONs without `image_error`; `system_info.json` recorded `NVIDIA GeForce RTX 4070` (vulkan, forward_plus); `performance.jsonl` written; smoke passed twice.
 - Live sample at 480x270 on the RTX 4070: `fps_avg` 118.4, `fps_min` 24.3, `frame_time_max_ms` 41.08; latency probe measured 33.98 ms (cloudflare) and 33.82 ms (google); `system_info.json` carries settings, audio, `gpu.driver_info: ["i915", ""]` (Mesa probe on this run) and DPI 96.
 - Demo (`demo/demo.tscn`, `--quit-after 1400`): `events.jsonl` contains `SESSION_START`, `FRAME_HITCH`, `NPC_ERROR BrokenBot`, `NPC_ERROR FellBot`, `SNAPSHOT AUTO`, `SNAPSHOT EVENT`, `SESSION_END`; `npc_errors.jsonl` has both broken actors; exit code 0.
@@ -365,13 +365,31 @@ The autoload was added to the installed runtime's `project.godot` alongside the 
 - Windowed `--quit-after 1200` (1152x648 window, display scale 2.0, DPI 52, refresh 119.9, RTX 4070, driver_info `["nvidia", "620.85.02"]`): 4 `ENGINE_WARN` captured, `PERF FRAME_HITCH`, `SNAPSHOT EVENT` and `SNAPSHOT AUTO` both 2560x1440 JPGs (76 KB) via the SubViewport downscale path (display scale 2 made the frame larger than the cap), audio state (3 players, 1 playing), performance summary: 1199 frames, avg 117.5 FPS, 1% low 71.4, min 15.6, avg frame 8.51 ms, p99 14.0 ms, worst 63.9 ms, 2 hitches over 50 ms (1 event), peak 831 MB RAM / 1122 MB VRAM, ping avg 30.2 ms, `clean_exit: true`, exit 0.
 - The run surfaced one real gap: Garden's GameLoader looks for `~/.local/share/Fallout4/plugins.txt`, which the Linux candidate list did not include. Added as the first Linux candidate.
 
+### Live Garden Engine playtest via the launcher (fullscreen 4K, beta.5 runtime)
+
+Launched through `GardenPlay-linux-x64` (Convert & Play), skipped the intro, walked the prewar bathroom scene with scripted X11 input for about 3.3 minutes, then closed the window mid-session. Session duration 439 s, 2635 frames, exit 0, `clean_exit: true`.
+
+Captured: 4 unique `ENGINE_WARN` groups (C# Bink fallback warnings etc.), 1 dedup summary, 11 `MAIN_THREAD_FREEZE` events with ring dumps (3-4 s stalls during prewar loading, one 24.3 s stall), 6 auto + 69 event snapshots (all 2560x1440 JPG, avg 203 KB, total 15.4 MB), 60 ping samples (all OK, 20-38 ms), audio block (19 players, 7 playing, 8 null stream), no `npc_errors.jsonl` (no NPCs in the `npcs` group), no `assets.jsonl` (manual snapshot did not fire because F10 was consumed by the game), `cell` = `UNKNOWN` everywhere (the game does not set the `current_cell` meta).
+
+What the logs showed:
+- Delta clamping: `performance.jsonl` reported `fps_avg` around 40 while 2635 frames over 439 s is 6.0 FPS; `fps_min` was exactly 15.0 in every sample and `frame_time_max_ms` was exactly 66.67, while the game's own monitor and our snapshot `fps` field showed 3 FPS and frame times of 313 ms. Fixed by switching to wall-clock timing.
+- Event snapshot storm: a hitch every few seconds produced one event snapshot every 5 s (69 in 7 minutes), each doing a SubViewport capture, JPEG encode, state dump and ring dump while the game was already struggling. Fixed by exponential backoff plus the 60 s reset.
+- Watchdog repeats: one loading episode fired 8 freeze dumps because the main thread briefly ticked between 3 s stalls and the watchdog treated any thaw as re-arm. Fixed by requiring a healthy window of a full threshold before re-arming.
+- F10 never reached `_unhandled_input`, while W/A/S/D breadcrumbs were recorded, so the game consumes keys before unhandled input. Fixed by handling the action in `_input` and moving the autoload last among root children; covered by a test that feeds a synthetic F10 key event through `_input`.
+- Scene context was missing entirely when `cell` was not set. Added a `scene` field everywhere.
+
+Comparison with the baseline run (same launcher flow, same scripted walking, autoload removed, 342 s): baseline main-thread frames over 100 ms averaged 197.6 ms vs 421.5 ms with diagnostics; stalls over 250 ms: 40 vs 849; stalls over 500 ms: 24 vs 121; max stall: 5.95 s vs 24.29 s; game scene timer advanced 176 s in 342 s (baseline) vs 50 s in 439 s (diagnostics). The baseline was smoother, consistent with the feel test. Caveat: the diagnostics run was the first to enter prewar gameplay after the converter rebuilt caches, so shader/pipeline compilation and OS file cache warming also contributed; the Vulkan pipeline cache (1.9 GB) was rewritten during the runs. A fair overhead measurement needs a warm-cache A/B with the fixed build.
+
 ## 14. Limits and notes
 
 - Screenshots need a real display; headless snapshots write state JSON with `image_error`.
 - `Logger` only exposes `_log_error` in the 4.5+ Godot API used here (`_log_message(String, bool)` has a different signature and is left unimplemented).
 - Engine error dedup uses file, line and message. `push_error` and `push_warning` report the engine-side call site, so identical messages from different scripts share one key; runtime script errors report their script file and line and dedup precisely.
 - The watchdog is a GDScript thread: a native crash or engine deadlock in the render thread is outside its reach; use the optional C++ hook or minidump tooling for those.
-- Frame-hitch detection is based on `_process` delta; the first 5 frames are ignored to skip startup shader warmup noise only partially (a long first warmup frame can still log one hitch, which is desirable evidence).
+- Frame-hitch detection is based on wall-clock frame time (`Time.get_ticks_usec()` difference between `_process` calls), not the `_process` delta argument. Garden Engine (4.9 dev fork) clamps `delta` to about 66.7 ms even when a frame really took several seconds, so delta-based hitches, FPS and timers all under-reported (a 439 s session reported `fps_avg` 40.6 while delivering 2635 frames, i.e. 6.0 FPS; every sample's `fps_min` sat exactly at 15.0 = 1000/66.7). All timers driven in `_process` (ring, auto snapshot, NPC scan, perf sample, last-breath, latency poll) accumulate the same wall delta. The first 5 frames are ignored to skip startup shader warmup noise only partially (a long first warmup frame can still log one hitch, which is desirable evidence).
+- The main thread freeze watchdog re-arms only after the heartbeat has been fresh for a full `freeze_threshold_ms` window. In the 4K playtest a stuttering scene load delivered a few-millisecond process slice every 3.2 s; the old "thaw = re-arm" logic fired 8 freeze dumps for one loading episode. Re-arming after sustained health records one freeze per episode.
+- The manual snapshot action is handled in `_input`; the autoload moves itself to the end of the root's children on its first `_process` frame so its `_input` runs before game scripts (Godot calls `_input` in reverse child order). The original `_unhandled_input` binding did not fire in Garden Engine because the game consumes keyboard input before unhandled input is dispatched (confirmed by the missing `Key:F10` breadcrumb while W/A/S/D breadcrumbs were recorded). The autoload does not mark the event handled.
+- All context records include a `scene` field with `get_tree().current_scene.scene_file_path`, alongside the host-provided `cell` (which stayed `UNKNOWN` in Garden Engine because the game does not set the `current_cell` meta yet).
 - Actor metadata names are conventions (`form_id`, `editor_id`, `current_ai_package`, `papyrus_errors`, `current_cell`); adapt them in one place if the game uses different ones.
 - Headless runs report `gpu.adapter_name = "headless (no renderer)"`, empty vendor and API version, and zero VRAM; windowed runs report the real adapter.
 - `kernel` is only filled on Godot builds that expose `OS.get_kernel_version()`; otherwise it stays empty.

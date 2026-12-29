@@ -40,6 +40,9 @@ const AssetAuditorScript = preload("res://systems/diagnostics/asset_auditor.gd")
 @export var flush_interval: float = 2.0
 @export var frame_hitch_ms: float = 50.0
 @export var event_snapshot_cooldown: float = 5.0
+# Event snapshots back off exponentially (cooldown x1, x2, x4 ... up to this multiplier)
+# while triggers keep firing, so a hitch storm cannot turn into a snapshot storm.
+@export var event_snapshot_max_backoff: float = 8.0
 @export var enable_watchdog: bool = true
 @export var freeze_threshold_ms: int = 3000
 @export var watchdog_poll_ms: int = 500
@@ -133,6 +136,10 @@ var _npc_timer: float = 0.0
 var _frames_processed: int = 0
 var _frame_ms: float = 0.0
 var _last_event_snapshot_msec: int = -1000000
+var _event_snapshot_next_allowed_msec: int = 0
+var _event_snapshot_backoff: float = 1.0
+var _last_process_usec: int = 0
+var _input_priority_set: bool = false
 var _player: Node3D = null
 var _nearby_npc_count: int = 0
 var _nearby_npc_error_count: int = 0
@@ -152,6 +159,7 @@ func _ready() -> void:
 	_headless = DisplayServer.get_name() == "headless"
 
 	_session_start_msec = Time.get_ticks_msec()
+	_last_process_usec = _session_start_msec * 1000
 	_init_session_dir()
 
 	writer = WriterScript.new(session_dir)
@@ -231,13 +239,28 @@ func is_enabled() -> bool:
 	return not _disabled
 
 
-func _process(delta: float) -> void:
+func _process(_delta: float) -> void:
 	if _disabled or _shutting_down or writer == null:
 		return
+	if not _input_priority_set:
+		_input_priority_set = true
+		var root := get_parent()
+		if root != null and root == get_tree().root:
+			# Process input first so the F10 snapshot key is seen even when game scripts
+			# consume input later in the tree (Godot delivers input in reverse child order).
+			root.move_child(self, root.get_child_count() - 1)
 	if watchdog != null:
 		watchdog.beat()
 
-	_frame_ms = delta * 1000.0
+	# Wall-clock frame time: some engine builds clamp `delta` under heavy stalls (observed in
+	# Garden Engine: delta caps around 66.7 ms during multi-second hitches), which would make
+	# FPS, frame time and timers report game time instead of real time. Use ticks instead.
+	var now_usec := Time.get_ticks_usec()
+	var wall_delta: float = 0.0
+	if _last_process_usec > 0:
+		wall_delta = float(now_usec - _last_process_usec) / 1000000.0
+	_last_process_usec = now_usec
+	_frame_ms = wall_delta * 1000.0
 	_frames_processed += 1
 	var now_ms := Time.get_ticks_msec()
 
@@ -249,17 +272,17 @@ func _process(delta: float) -> void:
 		perf.hitch_ms = frame_hitch_ms
 		perf.track(_frame_ms)
 
-	_latency_poll_timer += delta
+	_latency_poll_timer += wall_delta
 	if _latency_poll_timer >= 0.1:
 		_latency_poll_timer = 0.0
 		_drain_latency(now_ms)
 
-	_lastbreath_timer += delta
+	_lastbreath_timer += wall_delta
 	if _lastbreath_timer >= maxf(0.1, lastbreath_interval):
 		_lastbreath_timer = 0.0
 		_publish_last_known_state(false)
 
-	_perf_timer += delta
+	_perf_timer += wall_delta
 	if _perf_timer >= maxf(0.05, perf_sample_interval):
 		_perf_timer = 0.0
 		_flush_perf_sample()
@@ -278,17 +301,17 @@ func _process(delta: float) -> void:
 	_drain_engine_errors(now_ms)
 	_emit_many(dedup.flush_expired(now_ms, _dedup_window_ms()))
 
-	_ring_timer += delta
+	_ring_timer += wall_delta
 	if _ring_timer >= maxf(0.01, ring_interval):
 		_ring_timer = 0.0
 		_push_telemetry()
 
-	_auto_timer += delta
+	_auto_timer += wall_delta
 	if _auto_timer >= maxf(0.05, auto_screenshot_interval):
 		_auto_timer = 0.0
 		trigger_snapshot("auto", not use_jpg_for_auto)
 
-	_npc_timer += delta
+	_npc_timer += wall_delta
 	if _npc_timer >= maxf(0.05, npc_scan_interval):
 		_npc_timer = 0.0
 		_audit_nearby_npcs(now_ms)
@@ -296,18 +319,15 @@ func _process(delta: float) -> void:
 	writer.flush(false, now_ms, flush_bytes, int(flush_interval * 1000.0))
 
 
-func _unhandled_input(event: InputEvent) -> void:
-	if _disabled:
-		return
-	if event.is_action_pressed(snapshot_action):
-		trigger_snapshot("manual", true)
-
-
-## Input breadcrumbs: key and button presses only (no text entry, no mouse position).
-## Stored in RAM and attached to snapshot state and the last-breath marker as repro context.
+## Input handling: manual snapshot action plus the input breadcrumb ring. This node is moved
+## to the end of the root's children on the first frame so its _input runs before game
+## scripts (Godot delivers input in reverse child order); an unhandled_input hook is not
+## enough when the game consumes keys before unhandled input is dispatched.
 func _input(event: InputEvent) -> void:
 	if _disabled or _shutting_down:
 		return
+	if event.is_action_pressed(snapshot_action):
+		trigger_snapshot("manual", true)
 	var label := ""
 	if event is InputEventKey:
 		var key := event as InputEventKey
@@ -430,9 +450,15 @@ func _maybe_event_snapshot(reason: String) -> void:
 	if _shutting_down:
 		return
 	var now_ms := Time.get_ticks_msec()
-	if now_ms - _last_event_snapshot_msec < int(maxf(0.0, event_snapshot_cooldown) * 1000.0):
+	if now_ms < _event_snapshot_next_allowed_msec:
 		return
+	if now_ms - _last_event_snapshot_msec > 60000:
+		_event_snapshot_backoff = 1.0
 	_last_event_snapshot_msec = now_ms
+	var base_ms: float = maxf(event_snapshot_cooldown, 0.0) * 1000.0
+	var max_backoff: float = maxf(1.0, event_snapshot_max_backoff)
+	_event_snapshot_next_allowed_msec = now_ms + int(base_ms * _event_snapshot_backoff)
+	_event_snapshot_backoff = minf(_event_snapshot_backoff * 2.0, max_backoff)
 	trigger_snapshot("event", not use_jpg_for_auto, reason)
 
 
@@ -596,6 +622,7 @@ func _collect_full_state_dump(trigger: String, image_path: String, reason: Strin
 			"position": _vec3_array(player.global_position) if player != null else [],
 			"cell": _current_cell(),
 		},
+		"scene": _scene_path(),
 		"nearby_npcs": npcs,
 		"recent_input": _input_history.duplicate(true),
 		"network": _network_stats.duplicate(true),
@@ -669,6 +696,7 @@ func _flush_perf_sample() -> void:
 		"draw_calls": int(Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)),
 		"active_objects": int(Performance.get_monitor(Performance.OBJECT_COUNT)),
 		"cell": _current_cell(),
+		"scene": _scene_path(),
 		"npc_count": _nearby_npc_count,
 		"ping_ms": snappedf(_last_ping_ms, 0.01),
 	})
@@ -777,6 +805,7 @@ func _push_telemetry() -> void:
 		"vram_mb": snappedf(Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED) / 1048576.0, 0.1),
 		"pos": _vec3_array(player.global_position) if player != null else [],
 		"cell": cell,
+		"scene": _scene_path(),
 		"npc_count": _nearby_npc_count,
 		"npc_errors": _nearby_npc_error_count,
 		"ping_ms": snappedf(_last_ping_ms, 0.01),
@@ -1120,6 +1149,7 @@ func _publish_last_known_state(clean_exit: bool, extra: Dictionary = {}) -> void
 		"fps": Engine.get_frames_per_second(),
 		"frame_time_ms": snappedf(_frame_ms, 0.01),
 		"cell": _current_cell(),
+		"scene": _scene_path(),
 		"pos": _vec3_array(player.global_position) if player != null else [],
 		"last_event": {"cat": _last_event_cat, "code": _last_event_code, "ts": _last_event_ts},
 		"last_input": _input_history.back() if not _input_history.is_empty() else {},
@@ -1145,6 +1175,19 @@ func _get_player() -> Node3D:
 			if tree != null:
 				_player = tree.get_first_node_in_group("player") as Node3D
 	return _player
+
+
+## Scene fallback context for runs where the host does not set the "current_cell" meta.
+func _scene_path() -> String:
+	if not is_inside_tree():
+		return ""
+	var tree := get_tree()
+	if tree == null:
+		return ""
+	var scene := tree.current_scene
+	if scene != null and scene.scene_file_path != "":
+		return scene.scene_file_path
+	return ""
 
 
 func _current_cell() -> String:

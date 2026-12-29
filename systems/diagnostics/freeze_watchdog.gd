@@ -20,6 +20,7 @@ var _heartbeat_msec: int = 0
 var _stop: bool = false
 var _running: bool = false
 var _frozen: bool = false
+var _healthy_since_msec: int = 0
 
 
 func start() -> void:
@@ -63,13 +64,21 @@ func _loop() -> void:
 		if stop:
 			break
 
-		var stalled_ms: int = Time.get_ticks_msec() - heartbeat
+		var now_ms: int = Time.get_ticks_msec()
+		var stalled_ms: int = now_ms - heartbeat
 		if stalled_ms >= freeze_threshold_ms:
+			_healthy_since_msec = 0
 			if not _frozen:
 				_frozen = true
 				freeze_count += 1
 				if on_freeze.is_valid():
 					on_freeze.call(stalled_ms)
 		else:
-			_frozen = false
+			# Re-arm only after the main thread has stayed healthy for a full threshold
+			# window. Without this, a stuttering load that briefly ticks between 3 s stalls
+			# fires a freeze dump every few seconds for the same episode.
+			if _healthy_since_msec == 0:
+				_healthy_since_msec = now_ms
+			elif now_ms - _healthy_since_msec >= freeze_threshold_ms:
+				_frozen = false
 	_running = false
