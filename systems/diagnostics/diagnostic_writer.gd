@@ -105,8 +105,10 @@ func post_atomic_text(path: String, text: String) -> void:
 	post(func() -> void: _write_atomic(path, text))
 
 
-func post_image(path: String, image: Image, lossless: bool, jpg_quality: float = 0.85) -> void:
-	post(func() -> void: _save_image(path, image, lossless, jpg_quality))
+## max_edge > 0 downsizes the image (keeping aspect) on the worker thread before saving,
+## so 4K/high-DPI windows do not produce huge files or long encode times.
+func post_image(path: String, image: Image, lossless: bool, jpg_quality: float = 0.85, max_edge: int = 0) -> void:
+	post(func() -> void: _save_image(path, image, lossless, jpg_quality, max_edge))
 
 
 ## Watchdog thread: append directly, bypassing the buffers, under the file mutex.
@@ -200,9 +202,16 @@ func _write_atomic(path: String, text: String) -> void:
 func _write_atomic_locked(path: String, text: String) -> void:
 	var tmp := path + ".tmp"
 	_write_text_unlocked(tmp, text)
-	if DirAccess.rename_absolute(tmp, path) != OK:
-		_write_text_unlocked(path, text)
-		DirAccess.remove_absolute(tmp)
+	if DirAccess.rename_absolute(tmp, path) == OK:
+		return
+	# Windows can refuse a rename over an existing or briefly locked file: remove the
+	# target and retry once, then fall back to a direct write so the marker still lands.
+	if FileAccess.file_exists(path):
+		DirAccess.remove_absolute(path)
+	if DirAccess.rename_absolute(tmp, path) == OK:
+		return
+	_write_text_unlocked(path, text)
+	DirAccess.remove_absolute(tmp)
 
 
 func _append_path(path: String, lines: PackedStringArray) -> void:
@@ -222,12 +231,24 @@ func _append_path(path: String, lines: PackedStringArray) -> void:
 	f.close()
 
 
-func _save_image(path: String, image: Image, lossless: bool, jpg_quality: float) -> void:
+func _save_image(path: String, image: Image, lossless: bool, jpg_quality: float, max_edge: int = 0) -> void:
 	DirAccess.make_dir_recursive_absolute(path.get_base_dir())
+	var to_save: Image = image
+	if max_edge > 0 and image != null and not image.is_empty():
+		var w: int = image.get_width()
+		var h: int = image.get_height()
+		var longest: int = maxi(w, h)
+		if longest > max_edge:
+			var factor: float = float(max_edge) / float(longest)
+			var nw: int = maxi(1, int(round(w * factor)))
+			var nh: int = maxi(1, int(round(h * factor)))
+			var scaled: Image = image.duplicate()
+			scaled.resize(nw, nh, Image.INTERPOLATE_BILINEAR)
+			to_save = scaled
 	var err: Error
 	if lossless:
-		err = image.save_png(path)
+		err = to_save.save_png(path)
 	else:
-		err = image.save_jpg(path, jpg_quality)
+		err = to_save.save_jpg(path, jpg_quality)
 	if err != OK:
 		write_errors += 1

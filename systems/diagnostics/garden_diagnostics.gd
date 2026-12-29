@@ -76,6 +76,9 @@ const AssetAuditorScript = preload("res://systems/diagnostics/asset_auditor.gd")
 @export var input_history_size: int = 32
 @export var asset_audit_on_snapshot: bool = true
 @export var collect_audio_in_state: bool = true
+# 0 = save snapshots at full window resolution. Set e.g. 2560 on 4K/high-DPI setups to
+# cap snapshot size and encode time; scaling runs on the worker thread.
+@export var snapshot_max_edge: int = 0
 
 # --- Runtime ---------------------------------------------------------------
 var session_dir: String = ""
@@ -139,8 +142,9 @@ func _ready() -> void:
 		return
 
 	var env_root := OS.get_environment("GARDEN_DIAG_SESSION_ROOT")
-	if env_root != "":
+	if env_root.strip_edges() != "":
 		session_root = env_root
+	session_root = SystemProbeScript.normalize_dir_path(session_root)
 	_headless = DisplayServer.get_name() == "headless"
 
 	_session_start_msec = Time.get_ticks_msec()
@@ -460,7 +464,7 @@ func trigger_snapshot(tag: String, lossless: bool = false, reason: String = "") 
 		if img == null or img.is_empty():
 			image_error = "viewport image unavailable"
 		else:
-			writer.post_image(image_path, img, lossless, snapshot_jpg_quality)
+			writer.post_image(image_path, img, lossless, snapshot_jpg_quality, snapshot_max_edge)
 
 	if image_error != "":
 		state["image_error"] = image_error

@@ -148,9 +148,20 @@ Deduplicated repeats produce a summary entry with the same `cat`, `code` and `le
 
 A telemetry entry is pushed every `ring_interval` (1 s) with: `ts`, `frame`, `fps`, `frame_time_ms`, `ram_mb`, `vram_mb`, `pos`, `cell`, `npc_count`, `npc_errors`, `ping_ms`, `ping_target`. `events.jsonl` freezes carry `data.freeze_ms`, `data.threshold_ms`, `data.ring_dump`, `data.ring_entries`, `data.last_entry`.
 
+### Display info cross-platform
+
+`system_info.json.display` holds `server`, `screen_count`, `current_screen`, `screen_width`/`screen_height` of the current monitor, `window_width`/`window_height`, `dpi`, `refresh_rate` (0.0 when the OS does not report it) and `scale` (1.0 unless `DisplayServer.screen_get_scale` exists). In headless mode the display server is `"headless"` and sizes are 0 or dummy values.
+
+### Cross-platform notes
+
+- `SystemProbe.normalize_dir_path` runs on `session_root` at startup: strips quotes, converts `\` to `/`, removes trailing separators except `user://` and `C:/`, and falls back to `user://diagnostic_logs` when empty.
+- `SystemProbe.plugin_candidates()` returns per-platform plugins.txt locations: on Windows `%LOCALAPPDATA%\Fallout4\plugins.txt` then `%USERPROFILE%\Documents\My Games\Fallout4\plugins.txt`; on Linux the Steam Proton `compatdata/377160` path then `STEAM_COMPAT_DATA_PATH`; finally `user://plugins.txt`. `probe_plugins` strips a UTF-8 BOM and handles CRLF via `strip_edges` per line.
+- `_write_atomic_locked` (last-breath marker, both via the worker and the watchdog) retries a failed rename after removing the target (Windows can refuse to rename over a locked file) and falls back to a direct write.
+- Snapshot downsizing: `snapshot_max_edge` (0 = off) resizes a copy of the image on the writer thread before encoding (bilinear, aspect preserved). The GPU readback stays at window resolution; the setting controls file size and encode time.
+
 ### system_info.json
 
-Collected once in `_ready()` by `SystemProbe.collect()`, written to `system_info.json` and embedded in `SESSION_START.data.system`:
+Collected once in `_ready()` by `SystemProbe.collect(plugins_path)`, written to `system_info.json` and embedded in `SESSION_START.data.system`:
 
 ```json
 {
@@ -160,8 +171,12 @@ Collected once in `_ready()` by `SystemProbe.collect()`, written to `system_info
   "os": {"name": "Linux", "version": "44", "distribution": "Nobara", "kernel": "", "architecture": "x86_64", "locale": "en_GB", "timezone": "GMT", "debug_build": true},
   "cpu": {"model": "Intel(R) Core(TM) i7-14700K", "logical_cores": 28},
   "memory": {"total_mb": 64051.9, "free_mb": 21091.8, "available_mb": 25496.3},
-  "gpu": {"adapter_name": "NVIDIA GeForce RTX 4070", "adapter_vendor": "NVIDIA", "adapter_api_version": "1.4.357", "rendering_method": "forward_plus", "rendering_driver": "vulkan", "video_mem_used_mb": 0.0},
-  "display": {"server": "X11", "screen_width": 3840, "screen_height": 2160, "window_width": 480, "window_height": 270}
+  "gpu": {"adapter_name": "NVIDIA GeForce RTX 4070", "adapter_vendor": "NVIDIA", "adapter_api_version": "1.4.357", "driver_info": ["i915", ""], "rendering_method": "forward_plus", "rendering_driver": "vulkan", "video_mem_used_mb": 0.0},
+  "display": {"server": "X11", "screen_count": 1, "current_screen": 0, "screen_width": 3840, "screen_height": 2160, "window_width": 480, "window_height": 270, "dpi": 96, "refresh_rate": 60.0, "scale": 1.0},
+  "settings": {"max_fps": 0, "physics_ticks_per_second": 60, "vsync_mode": 1, "window_mode": 1, "project_settings": {"...": "..."}},
+  "audio": {"driver": "PulseAudio", "mix_rate": 48000.0, "output_latency_ms": 20.0, "buses": 1},
+  "mods": {"source": "", "count": 0, "plugins": [], "sha256": ""},
+  "cmdline_user_args": []
 }
 ```
 
@@ -335,7 +350,7 @@ Optional SQLite (WAL) extension: if 2+ hour sessions make JSONL awkward, add a w
 
 Environment: Godot 4.8.stable.official.6b1d9928d, Nobara Linux, Vulkan Forward+, RTX 4070.
 
-- `tests/run_tests.sh --no-visual`: 98 passed, 0 failed (two consecutive runs).
+- `tests/run_tests.sh --no-visual`: 106 passed, 0 failed (two consecutive runs).
 - Windowed `tests/screenshot_smoke.tscn` at 480x270: 5 auto JPGs and one manual PNG with correct magic bytes, all paired state JSONs without `image_error`; `system_info.json` recorded `NVIDIA GeForce RTX 4070` (vulkan, forward_plus); `performance.jsonl` written; smoke passed twice.
 - Live sample at 480x270 on the RTX 4070: `fps_avg` 118.4, `fps_min` 24.3, `frame_time_max_ms` 41.08; latency probe measured 33.98 ms (cloudflare) and 33.82 ms (google); `system_info.json` carries settings, audio, `gpu.driver_info: ["i915", ""]` (Mesa probe on this run) and DPI 96.
 - Demo (`demo/demo.tscn`, `--quit-after 1400`): `events.jsonl` contains `SESSION_START`, `FRAME_HITCH`, `NPC_ERROR BrokenBot`, `NPC_ERROR FellBot`, `SNAPSHOT AUTO`, `SNAPSHOT EVENT`, `SESSION_END`; `npc_errors.jsonl` has both broken actors; exit code 0.

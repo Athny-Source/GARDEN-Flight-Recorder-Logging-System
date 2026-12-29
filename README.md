@@ -43,7 +43,7 @@ Status: implemented and verified with the headless acceptance suite and a window
 | `systems/diagnostics/latency_probe.gd` | Background TCP-connect latency probe with configurable targets. |
 | `systems/diagnostics/asset_auditor.gd` | On-demand mesh/audio integrity scan for `assets.jsonl`. |
 | `demo/` | Manual demo scene: fake player, healthy actor and two broken actors, F10 support. |
-| `tests/test_diagnostics.gd` | 98-check headless acceptance suite (session start, system info, plugins, dedup, ring, snapshots, performance, latency, timings/cells, streaming/scripts/markers, last-breath/memory alerts, input/audio/asset audit, NPC audit, hitch, freeze, shutdown). |
+| `tests/test_diagnostics.gd` | 106-check headless acceptance suite (session start, system info, plugins, dedup, ring, snapshots, performance, latency, timings/cells, streaming/scripts/markers, last-breath/memory alerts, input/audio/asset audit, NPC audit, hitch, freeze, shutdown). |
 | `tests/screenshot_smoke.gd` | Windowed smoke test: real JPG and PNG files plus paired state JSON, real GPU adapter, performance sample. |
 | `tests/run_tests.sh` | Runs import, headless suite, and the windowed smoke test when a display exists. |
 | `docs/design.md` | Architecture, threading model, data schemas, integration checklist, acceptance matrix, limits. |
@@ -114,6 +114,7 @@ All knobs are exported on the `GardenDiagnostics` node (editable in the inspecto
 | `memory_alert_cooldown` | 60.0 | Minimum seconds between memory alerts. |
 | `input_history_size` | 32 | Input breadcrumbs kept in RAM (key/button names only). |
 | `asset_audit_on_snapshot` | true | Run the tree-wide asset audit on manual snapshots. |
+| `snapshot_max_edge` | 0 | 0 = full window resolution. Set e.g. 2560 on 4K/high-DPI displays to cap snapshot size (aspect-preserving downscale runs on the writer thread). |
 
 ## Host API for engine hooks
 
@@ -146,7 +147,7 @@ godot --path . --resolution 480x270 res://tests/screenshot_smoke.tscn
 godot --path . --quit-after 1400   # manual demo scene
 ```
 
-Verified output on Godot 4.8 stable: headless suite 98 passed, 0 failed (two consecutive runs); windowed smoke test all checks passed twice (real JPG/PNG snapshots paired with state JSON, real NVIDIA adapter in `system_info.json`, `performance.jsonl` written); demo run recorded `NPC_ERROR` for both broken actors, `FRAME_HITCH`, `SNAPSHOT AUTO/EVENT` and a clean `SESSION_END` with exit code 0. Gate check: `GARDEN_DIAGNOSTICS=0` creates no session folder.
+Verified output on Godot 4.8 stable: headless suite 106 passed, 0 failed (two consecutive runs); windowed smoke test all checks passed twice (real JPG/PNG snapshots paired with state JSON, real NVIDIA adapter in `system_info.json`, `performance.jsonl` written); demo run recorded `NPC_ERROR` for both broken actors, `FRAME_HITCH`, `SNAPSHOT AUTO/EVENT` and a clean `SESSION_END` with exit code 0. Gate check: `GARDEN_DIAGNOSTICS=0` creates no session folder.
 
 ## Proposed: Diagnostics mode (launcher)
 
@@ -173,6 +174,16 @@ The intended use is a **Diagnostics mode** switch in the GARDEN launcher. Off by
 | Cell / streaming / scripts | `CELL CELL_ENTER` / `CELL_EXIT` events, `streaming.jsonl`, `scripts.jsonl`, `SCRIPT SLOW_CALL` | cell change, 1 Hz auto; host-driven | cell name, load_ms, time in cell; streaming backlog and HLOD/texture/material misses; script call name + ms, WARN over 50 ms |
 | Repro breadcrumbs | snapshot state `recent_input`, `last_known_state.json` `last_input`, `markers.jsonl`, `GAME` events | live / host-driven | last 32 key and mouse/pad button presses (no text entry); quest stages, locations, saves, loads, player state (death, respawn...) |
 | Asset / audio / network session | `assets.jsonl`, `ASSET AUDIT`, snapshot state `audio`, `network_session.jsonl` | manual snapshots, host-driven | null meshes and missing materials with node paths, audio player/playing/missing-stream counts, audio config; network bytes, packets, loss %, jitter, RTT, peers per sample |
+
+## Platform notes (Windows, Linux, other setups and resolutions)
+
+- Everything uses platform-neutral Godot APIs (FileAccess/DirAccess, DisplayServer, OS, StreamPeerTCP, Thread). No shell calls, no platform-specific binaries.
+- **Paths**: `session_root` and `GARDEN_DIAG_SESSION_ROOT` are normalised (`\` to `/`, quotes stripped, trailing separators removed, drive roots and `user://` preserved). On Windows the default resolves to `%APPDATA%\Godot\app_userdata\<project>\diagnostic_logs\` or wherever the launcher points `GARDEN_DIAG_SESSION_ROOT`.
+- **Atomic marker writes**: temp file + rename; if Windows refuses the rename (existing/locked target), the target is removed and the rename retried once, then a direct write is used. Temp files are cleaned up.
+- **plugins.txt lookup**: explicit path, then `GARDEN_PLUGINS_TXT`, then platform candidates: Windows `%LOCALAPPDATA%\Fallout4\plugins.txt` and `%USERPROFILE%\Documents\My Games\Fallout4\plugins.txt`; Linux the Steam Proton `compatdata/377160` path and `STEAM_COMPAT_DATA_PATH`; then `user://plugins.txt`. UTF-8 BOM and CRLF line endings are handled.
+- **Displays**: `system_info.json.display` records server, monitor count, current monitor, monitor size, window size, DPI, refresh rate and scale (when the OS reports them), so multi-monitor and high-DPI setups are identifiable.
+- **Resolutions**: snapshots work at any window size. On 4K/high-DPI windows set `snapshot_max_edge` (for example 2560) to cap the saved image; scaling and encoding run off the main thread.
+- **Verified on**: Linux (Nobara, Godot 4.8, Vulkan, RTX 4070). The Windows code paths (path normalisation, plugins.txt candidates, rename fallback, BOM/CRLF parsing) are implemented and unit-tested in platform-neutral form, but the project has not been run on a Windows machine yet.
 
 ## Notes and limits
 

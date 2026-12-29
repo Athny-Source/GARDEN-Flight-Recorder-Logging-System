@@ -64,7 +64,7 @@ Zip the `session_YYYY-MM-DD_HH-MM-SS` folder. `events.jsonl` and the ring dumps 
 
 ## Verification done in this repo
 
-- Headless acceptance suite: 98 checks pass across two consecutive runs, covering session lifecycle, system info (settings, audio, GPU driver info, DPI), plugins.txt probing, error dedup, ring buffer, snapshots, performance samples and summary (1% low, peaks, memory alert), latency probe (local TCP listener success plus refused port failure), load timings and cell enter/exit, streaming/script/marker streams, last-breath marker updates and frozen marker, input/audio/asset audit in snapshots, NPC audit, frame hitch, freeze watchdog and clean shutdown.
+- Headless acceptance suite: 106 checks pass across two consecutive runs, covering session lifecycle, system info (settings, audio, GPU driver info, DPI), plugins.txt probing, error dedup, ring buffer, snapshots, performance samples and summary (1% low, peaks, memory alert), latency probe (local TCP listener success plus refused port failure), load timings and cell enter/exit, streaming/script/marker streams, last-breath marker updates and frozen marker, input/audio/asset audit in snapshots, NPC audit, frame hitch, freeze watchdog and clean shutdown.
 - Windowed smoke test: real NVIDIA adapter recorded in `system_info.json`, real JPG/PNG snapshots, `performance.jsonl` written.
 - Live sample on the dev machine: RTX 4070, i7-14700K, 28 logical cores, 64 GB RAM, ping 33.98 ms to Cloudflare and 33.82 ms to Google at the time of the test.
 - Gate check: `GARDEN_DIAGNOSTICS=0` produces no session folder.

@@ -36,9 +36,11 @@ func _ready() -> void:
 	await _test_session_start()
 	await _test_system_info()
 	await _test_plugins()
+	await _test_platform_helpers()
 	await _test_deduplication()
 	await _test_ring_buffer()
 	await _test_snapshots_headless()
+	await _test_snapshot_downscale()
 	await _test_performance_logging()
 	await _test_latency_probe()
 	await _test_timings_and_cells()
@@ -125,6 +127,64 @@ func _test_plugins() -> void:
 			mod_event = e
 	_check("SYSTEM MOD_LIST event logged with plugin names",
 		not mod_event.is_empty() and mod_event.get("data", {}).get("plugins", []).has("Fallout4.esm"))
+
+
+func _test_platform_helpers() -> void:
+	_check("path normalisation handles Windows separators and trailing slashes",
+		SystemProbe.normalize_dir_path("C:\\Games\\diag\\") == "C:/Games/diag")
+	_check("path normalisation keeps user:// roots and drive roots",
+		SystemProbe.normalize_dir_path("user://diagnostic_logs/") == "user://diagnostic_logs"
+		and SystemProbe.normalize_dir_path("C:/") == "C:/")
+	_check("path normalisation strips quotes and falls back when empty",
+		SystemProbe.normalize_dir_path("\"C:\\logs\"") == "C:/logs" and SystemProbe.normalize_dir_path("   ") == "user://diagnostic_logs")
+	var candidates: Array = SystemProbe.plugin_candidates()
+	var has_user := false
+	var has_fallout := false
+	for c in candidates:
+		if str(c) == "user://plugins.txt":
+			has_user = true
+		if str(c).contains("Fallout4/plugins.txt"):
+			has_fallout = true
+	_check("plugin candidates include Fallout4 locations and user:// fallback", has_user and has_fallout, str(candidates))
+
+	# BOM + CRLF plugins.txt (Windows Notepad style).
+	var path := _session("plugins_crlf.txt")
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	f.store_buffer(PackedByteArray([0xEF, 0xBB, 0xBF]))
+	f.store_string("# crlf test\r\n*Fallout4.esm\r\nMyMod.esp\r\n")
+	f.close()
+	var info: Dictionary = GardenDiagnostics.probe_plugins(path)
+	_check("BOM + CRLF plugins.txt parsed",
+		int(info.get("count", 0)) == 2 and info.get("plugins", []) == ["Fallout4.esm", "MyMod.esp"], str(info))
+
+	# Atomic write replaces an existing file and leaves no temp behind.
+	var atomic_path := _session("atomic_probe.txt")
+	GardenDiagnostics.writer.post_atomic_text(atomic_path, "first")
+	await _wait(0.2)
+	GardenDiagnostics.writer.post_atomic_text(atomic_path, "second")
+	await _wait(0.2)
+	_check("atomic write replaces the previous file and cleans the temp file",
+		_read_text(atomic_path) == "second" and not FileAccess.file_exists(atomic_path + ".tmp"))
+
+
+func _test_snapshot_downscale() -> void:
+	var img := Image.create(200, 100, false, Image.FORMAT_RGB8)
+	img.fill(Color(0.4, 0.2, 0.1))
+	var jpg_path := _session("snapshots/downscale_probe.jpg")
+	var png_path := _session("snapshots/downscale_probe.png")
+	GardenDiagnostics.writer.post_image(jpg_path, img, false, 0.85, 64)
+	GardenDiagnostics.writer.post_image(png_path, img, true, 1.0, 50)
+	await _wait(0.4)
+	var jpg_loaded := Image.new()
+	var jpg_ok := FileAccess.file_exists(jpg_path) and jpg_loaded.load_jpg_from_buffer(FileAccess.get_file_as_bytes(jpg_path)) == OK
+	_check("JPG snapshot downscaled to max edge 64 keeping aspect",
+		jpg_ok and jpg_loaded.get_width() == 64 and jpg_loaded.get_height() == 32,
+		"%dx%d" % [jpg_loaded.get_width(), jpg_loaded.get_height()] if jpg_ok else "no image")
+	var png_loaded := Image.new()
+	var png_ok := FileAccess.file_exists(png_path) and png_loaded.load_png_from_buffer(FileAccess.get_file_as_bytes(png_path)) == OK
+	_check("PNG snapshot downscaled to max edge 50 keeping aspect",
+		png_ok and png_loaded.get_width() == 50 and png_loaded.get_height() == 25,
+		"%dx%d" % [png_loaded.get_width(), png_loaded.get_height()] if png_ok else "no image")
 
 
 func _test_deduplication() -> void:

@@ -29,16 +29,58 @@ static func collect(plugins_path: String = "") -> Dictionary:
 	}
 
 
-## Reads a Fallout-style plugins.txt: one plugin per line, "*" prefix and "#" comments
-## stripped. Returns {"source", "count", "plugins", "sha256"} or an empty list when the
-## file is missing. Never fails.
+## Normalise a directory path for cross-platform use: forward slashes, no quotes, no
+## trailing separator (except roots like "user://" or "C:/"), fallback when empty.
+static func normalize_dir_path(path: String) -> String:
+	var out := path.strip_edges().replace("\\", "/")
+	if out.length() >= 2 and out.begins_with("\"") and out.ends_with("\""):
+		out = out.substr(1, out.length() - 2).strip_edges()
+	while out.length() > 1 and out.ends_with("/") and not out.ends_with("://") and not out.ends_with(":/"):
+		out = out.substr(0, out.length() - 1)
+	if out == "":
+		out = "user://diagnostic_logs"
+	return out
+
+
+## Candidate plugins.txt locations in priority order, per platform. Windows and Linux
+## desktop paths are included, then a project-local override, then the env/path argument.
+static func plugin_candidates() -> Array:
+	var out: Array = []
+	var os_name := OS.get_name()
+	if os_name == "Windows":
+		var local_app_data: String = OS.get_environment("LOCALAPPDATA").replace("\\", "/")
+		if local_app_data != "":
+			out.append(local_app_data.path_join("Fallout4/plugins.txt"))
+		var profile: String = OS.get_environment("USERPROFILE").replace("\\", "/")
+		if profile != "":
+			out.append(profile.path_join("Documents/My Games/Fallout4/plugins.txt"))
+	elif os_name == "Linux":
+		var home: String = OS.get_environment("HOME")
+		if home != "":
+			out.append(home.path_join(".local/share/Steam/steamapps/compatdata/377160/pfx/drive_c/users/steamuser/AppData/Local/Fallout4/plugins.txt"))
+		var compat: String = OS.get_environment("STEAM_COMPAT_DATA_PATH").replace("\\", "/")
+		if compat != "":
+			out.append(compat.path_join("pfx/drive_c/users/steamuser/AppData/Local/Fallout4/plugins.txt"))
+	out.append("user://plugins.txt")
+	return out
+
+
+## Reads a Fallout-style plugins.txt: one plugin per line, BOM/CRLF tolerated, "*" prefix
+## and "#" comments stripped. Search order: explicit path, GARDEN_PLUGINS_TXT, platform
+## candidates, user://plugins.txt. Returns {"source", "count", "plugins", "sha256"} or an
+## empty list when nothing exists. Never fails.
 static func probe_plugins(plugins_path: String = "") -> Dictionary:
-	var path: String = plugins_path
-	if path == "":
-		path = OS.get_environment("GARDEN_PLUGINS_TXT")
-	if path == "":
-		path = "user://plugins.txt"
 	var out := {"source": "", "count": 0, "plugins": [], "sha256": ""}
+	var path: String = plugins_path.strip_edges()
+	if path == "":
+		path = OS.get_environment("GARDEN_PLUGINS_TXT").strip_edges()
+	if path != "" and path.begins_with("\"") and path.ends_with("\""):
+		path = path.substr(1, path.length() - 2)
+	if path == "":
+		for candidate in plugin_candidates():
+			if FileAccess.file_exists(candidate):
+				path = candidate
+				break
 	if path == "" or not FileAccess.file_exists(path):
 		return out
 	var f := FileAccess.open(path, FileAccess.READ)
@@ -46,6 +88,8 @@ static func probe_plugins(plugins_path: String = "") -> Dictionary:
 		return out
 	var text := f.get_as_text()
 	f.close()
+	if text.begins_with("\uFEFF"):
+		text = text.substr(1)
 	var plugins: Array = []
 	for raw_line in text.split("\n"):
 		var line := raw_line.strip_edges()
@@ -55,7 +99,7 @@ static func probe_plugins(plugins_path: String = "") -> Dictionary:
 			line = line.substr(1).strip_edges()
 		if line != "":
 			plugins.append(line)
-	out["source"] = path
+	out["source"] = path.replace("\\", "/")
 	out["count"] = plugins.size()
 	out["plugins"] = plugins
 	out["sha256"] = text.sha256_text()
@@ -145,13 +189,23 @@ static func _gpu_info() -> Dictionary:
 
 
 static func _display_info() -> Dictionary:
-	var screen_size: Vector2i = DisplayServer.screen_get_size()
+	var current_screen: int = DisplayServer.window_get_current_screen()
+	if current_screen < 0:
+		current_screen = 0
+	var screen_size: Vector2i = DisplayServer.screen_get_size(current_screen)
 	var window_size: Vector2i = DisplayServer.window_get_size()
-	return {
+	var info := {
 		"server": DisplayServer.get_name(),
+		"screen_count": DisplayServer.get_screen_count(),
+		"current_screen": current_screen,
 		"screen_width": screen_size.x,
 		"screen_height": screen_size.y,
 		"window_width": window_size.x,
 		"window_height": window_size.y,
-		"dpi": DisplayServer.screen_get_dpi(),
+		"dpi": DisplayServer.screen_get_dpi(current_screen),
+		"refresh_rate": snappedf(DisplayServer.screen_get_refresh_rate(current_screen), 0.1),
+		"scale": 1.0,
 	}
+	if DisplayServer.has_method("screen_get_scale"):
+		info["scale"] = snappedf(float(DisplayServer.call("screen_get_scale", current_screen)), 0.01)
+	return info
