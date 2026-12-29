@@ -601,7 +601,7 @@ func _test_input_and_audio_on_snapshot() -> void:
 			audit_detail_ok = d.has("nodes_scanned") and d.has("scan_ms") and int(d.get("meshes_scanned", 0)) > 0
 		if e.get("cat", "") == "SNAPSHOT" and e.get("code", "") == "MANUAL":
 			var sd: Dictionary = e.get("data", {})
-			snapshot_timing_ok = sd.has("state_collect_ms") and sd.has("image_capture_ms") and sd.has("post_ms")
+			snapshot_timing_ok = sd.has("state_collect_ms") and sd.has("image_capture_ms") and sd.has("post_ms") and sd.has("image_wait_ms") and sd.has("image_read_ms")
 	_check("ASSET AUDIT WARN event logged", audit_event)
 	_check("ASSET AUDIT event carries scan details", audit_detail_ok)
 	_check("SNAPSHOT event carries state/capture/post timings", snapshot_timing_ok)

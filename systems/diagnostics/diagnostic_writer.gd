@@ -182,7 +182,25 @@ func _worker() -> void:
 		if task.is_valid():
 			task.call()
 		elif should_stop:
+			# Tasks queued just before shutdown (e.g. append_json for SESSION_END and the
+			# summary) may have added lines to the buffers after the last flush; write
+			# whatever is left before leaving.
+			_flush_buffers_direct()
 			break
+
+
+func _flush_buffers_direct() -> void:
+	_mutex.lock()
+	if _buffered_bytes == 0 or _buffers.is_empty():
+		_buffers.clear()
+		_buffered_bytes = 0
+		_mutex.unlock()
+		return
+	var batch: Dictionary = _buffers
+	_buffers = {}
+	_buffered_bytes = 0
+	_mutex.unlock()
+	_write_batch(batch)
 
 
 func _write_batch(batch: Dictionary) -> void:

@@ -79,6 +79,7 @@ const AssetAuditorScript = preload("res://systems/diagnostics/asset_auditor.gd")
 @export var input_history_size: int = 32
 @export var asset_audit_on_snapshot: bool = true
 @export var asset_audit_nodes_per_frame: int = 300
+@export var audio_scan_nodes_per_frame: int = 400
 @export var collect_audio_in_state: bool = true
 # Snapshots are captured at up to this longest edge. When the window is larger, the frame
 # is drawn into a small SubViewport and only that image is read back, so 4K/high-DPI
@@ -147,6 +148,10 @@ var _nearby_npc_error_count: int = 0
 var _snapshot_busy: bool = false
 var _audit_running: bool = false
 var _audit_last_result: Dictionary = {}
+var _audio_scan_running: bool = false
+var _last_scene_cache: String = ""
+var _cap_wait_ms: float = 0.0
+var _cap_read_ms: float = 0.0
 var _maint_timer: float = 0.0
 var _house_timer: float = 0.0
 # Diagnostics' own main-thread cost, measured around the autoload's _process body.
@@ -419,7 +424,8 @@ func _emit_entry(entry: Dictionary) -> void:
 	_last_event_cat = str(entry.get("cat", ""))
 	_last_event_code = str(entry.get("code", ""))
 	_last_event_ts = str(entry.get("ts", ""))
-	writer.append("events.jsonl", JSON.stringify(entry))
+	# JSON serialization of the event line runs on the writer thread.
+	writer.append_json("events.jsonl", entry)
 	writer.append("session.log", _format_text_line(entry))
 	var level: String = entry.get("level", "INFO")
 	if level == "ERROR" or level == "CRITICAL":
@@ -523,6 +529,8 @@ func trigger_snapshot(tag: String, lossless: bool = false, reason: String = "") 
 
 	var image_error := ""
 	var capture_ms: float = 0.0
+	_cap_wait_ms = 0.0
+	_cap_read_ms = 0.0
 	if _headless:
 		image_error = "headless display: no viewport image"
 	else:
@@ -543,7 +551,9 @@ func trigger_snapshot(tag: String, lossless: bool = false, reason: String = "") 
 					return
 			if img == null or img.is_empty():
 				# Fallback to the direct full-resolution readback.
+				var direct_start := Time.get_ticks_usec()
 				img = vp.get_texture().get_image()
+				_cap_read_ms += (Time.get_ticks_usec() - direct_start) / 1000.0
 		if img == null or img.is_empty():
 			image_error = "viewport image unavailable"
 		else:
@@ -574,6 +584,8 @@ func trigger_snapshot(tag: String, lossless: bool = false, reason: String = "") 
 		"npc_count": state["nearby_npcs"].size(),
 		"state_collect_ms": snappedf(collect_ms, 0.01),
 		"image_capture_ms": snappedf(capture_ms, 0.01),
+		"image_wait_ms": snappedf(_cap_wait_ms, 0.01),
+		"image_read_ms": snappedf(_cap_read_ms, 0.01),
 		"post_ms": snappedf(post_ms, 0.01),
 	})
 	_snapshot_busy = false
@@ -605,13 +617,17 @@ func _capture_downscaled(main_vp: Viewport, max_edge: int) -> Image:
 
 	# UPDATE_ONCE draws on the next rendered frame; wait two post-draw signals so the
 	# SubViewport texture is guaranteed to hold the fresh frame.
+	var wait_start := Time.get_ticks_usec()
 	await RenderingServer.frame_post_draw
 	await RenderingServer.frame_post_draw
+	_cap_wait_ms += (Time.get_ticks_usec() - wait_start) / 1000.0
 	if not is_instance_valid(sub):
 		return null
 	var img: Image = null
 	if sub.get_texture() != null:
+		var read_start := Time.get_ticks_usec()
 		img = sub.get_texture().get_image()
+		_cap_read_ms += (Time.get_ticks_usec() - read_start) / 1000.0
 	sub.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	return img
 
@@ -682,39 +698,65 @@ func _collect_full_state_dump(trigger: String, image_path: String, reason: Strin
 		"network": _network_stats.duplicate(true),
 	}
 	if collect_audio_in_state:
-		# Tree-wide audio scan: fresh for manual snapshots, up to 10 s cached otherwise.
+		# Cached audio counts; refreshed incrementally across frames (never scans the tree
+		# synchronously inside _process). Manual snapshots accept any cached sample.
 		dump["audio"] = _get_audio_state(0 if trigger == "manual" else 10000)
 	if reason != "":
 		dump["reason"] = reason
 	return dump
 
 
-## Audio counts are tree-wide scans; auto snapshots may reuse a result up to max_age_ms old.
+## Returns the cached audio counts and schedules an incremental refresh if the cache is
+## missing or older than max_age_ms. The tree walk itself is chunked across frames
+## (`audio_scan_nodes_per_frame`) so snapshot state collection never scans the whole tree
+## on the main thread (17k nodes in Garden Engine cost 10-30 ms per synchronous scan).
 func _get_audio_state(max_age_ms: int) -> Dictionary:
 	var now_ms := Time.get_ticks_msec()
-	if max_age_ms > 0 and not _audio_state_cache.is_empty() and now_ms - _audio_state_msec <= max_age_ms:
-		return _audio_state_cache.duplicate(true)
-	_audio_state_cache = _collect_audio_state()
-	_audio_state_msec = now_ms
-	return _audio_state_cache.duplicate(true)
-
-
-func _collect_audio_state() -> Dictionary:
-	var out := {"players": 0, "playing": 0, "missing_stream": 0}
-	if not is_inside_tree():
-		return out
-	var tree := get_tree()
-	if tree == null:
-		return out
-	for type_name in ["AudioStreamPlayer", "AudioStreamPlayer2D", "AudioStreamPlayer3D"]:
-		for node in tree.root.find_children("*", type_name, true, false):
-			out["players"] = int(out["players"]) + 1
-			var player := node as Node
-			if player.has_method("is_playing") and player.call("is_playing"):
-				out["playing"] = int(out["playing"]) + 1
-			if player.get("stream") == null:
-				out["missing_stream"] = int(out["missing_stream"]) + 1
+	var age_ms: int = now_ms - _audio_state_msec if _audio_state_msec > 0 else 2147483647
+	var stale: bool = _audio_state_cache.is_empty() or age_ms > maxi(0, max_age_ms)
+	if stale and not _audio_scan_running:
+		_audio_scan_running = true
+		_refresh_audio_state_chunked()
+	if _audio_state_cache.is_empty():
+		return {"players": 0, "playing": 0, "missing_stream": 0, "sample_age_ms": -1}
+	var out: Dictionary = _audio_state_cache.duplicate(true)
+	out["sample_age_ms"] = now_ms - _audio_state_msec
 	return out
+
+
+func _refresh_audio_state_chunked() -> void:
+	var out := {"players": 0, "playing": 0, "missing_stream": 0}
+	var tree := get_tree() if is_inside_tree() else null
+	if tree == null:
+		_audio_scan_running = false
+		return
+	var budget: int = maxi(1, audio_scan_nodes_per_frame)
+	var stack: Array = []
+	for child in tree.root.get_children():
+		stack.append(child)
+	var processed: int = 0
+	while not stack.is_empty():
+		if _shutting_down:
+			_audio_scan_running = false
+			return
+		var node: Node = stack.pop_back()
+		if node == _snapshot_viewport:
+			continue
+		if node is AudioStreamPlayer or node is AudioStreamPlayer2D or node is AudioStreamPlayer3D:
+			out["players"] = int(out["players"]) + 1
+			if node.has_method("is_playing") and node.call("is_playing"):
+				out["playing"] = int(out["playing"]) + 1
+			if node.get("stream") == null:
+				out["missing_stream"] = int(out["missing_stream"]) + 1
+		for child in node.get_children():
+			stack.append(child)
+		processed += 1
+		if processed >= budget:
+			processed = 0
+			await get_tree().process_frame
+	_audio_state_cache = out
+	_audio_state_msec = Time.get_ticks_msec()
+	_audio_scan_running = false
 
 
 func _performance_dict() -> Dictionary:
@@ -1303,15 +1345,15 @@ func _get_player() -> Node3D:
 
 ## Scene fallback context for runs where the host does not set the "current_cell" meta.
 func _scene_path() -> String:
-	if not is_inside_tree():
-		return ""
-	var tree := get_tree()
-	if tree == null:
-		return ""
-	var scene := tree.current_scene
-	if scene != null and scene.scene_file_path != "":
-		return scene.scene_file_path
-	return ""
+	if is_inside_tree():
+		var tree := get_tree()
+		if tree != null:
+			var scene := tree.current_scene
+			if scene != null and scene.scene_file_path != "":
+				_last_scene_cache = scene.scene_file_path
+				return _last_scene_cache
+	# At shutdown current_scene is already cleared; keep the last known scene path.
+	return _last_scene_cache
 
 
 func _current_cell() -> String:
