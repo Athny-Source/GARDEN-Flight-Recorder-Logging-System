@@ -1,0 +1,28 @@
+; Engine configuration file.
+; GARDEN: Flight Recorder & Logging System (diagnostics addon for Garden Engine).
+
+config_version=5
+
+[application]
+
+config/name="GARDEN Flight Recorder"
+config/description="Flight Recorder and Logging System for Garden Engine: always-on diagnostic logging, 60-second telemetry ring buffer, crash-safe snapshots and NPC anomaly auditing."
+run/main_scene="res://demo/demo.tscn"
+config/features=PackedStringArray("4.5", "Forward Plus")
+
+[autoload]
+
+GardenDiagnostics="*res://systems/diagnostics/garden_diagnostics.gd"
+
+[debug]
+
+settings/gdscript/always_track_call_stacks=true
+
+[display]
+
+window/size/viewport_width=960
+window/size/viewport_height=540
+
+[rendering]
+
+renderer/rendering_method="forward_plus"
