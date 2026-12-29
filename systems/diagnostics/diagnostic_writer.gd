@@ -99,6 +99,22 @@ func post_text(path: String, text: String) -> void:
 	post(func() -> void: _write_text(path, text))
 
 
+## Serialize JSON on the worker thread, then write the file. Main-thread callers hand over
+## the Dictionary and return immediately; the data must not be mutated after posting.
+func post_json(path: String, data: Variant, pretty: bool = true) -> void:
+	post(func() -> void: _write_text(path, JSON.stringify(data, "	" if pretty else "")))
+
+
+## Same as post_json, written through a temp file plus rename (last_known_state.json).
+func post_json_atomic(path: String, data: Variant, pretty: bool = true) -> void:
+	post(func() -> void: _write_atomic(path, JSON.stringify(data, "	" if pretty else "")))
+
+
+## Buffer a single JSON line on a jsonl stream; serialization runs on the worker thread.
+func append_json(stream: String, data: Variant) -> void:
+	post(func() -> void: append(stream, JSON.stringify(data)))
+
+
 ## Write a file through a temp file plus rename, so a crash mid-write cannot leave a
 ## truncated file (used for last_known_state.json).
 func post_atomic_text(path: String, text: String) -> void:

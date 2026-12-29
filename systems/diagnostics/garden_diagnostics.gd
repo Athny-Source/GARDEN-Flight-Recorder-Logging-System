@@ -27,7 +27,7 @@ const AssetAuditorScript = preload("res://systems/diagnostics/asset_auditor.gd")
 
 # --- Configuration ---------------------------------------------------------
 @export var session_root: String = "user://diagnostic_logs"
-@export var auto_screenshot_interval: float = 10.0
+@export var auto_screenshot_interval: float = 20.0
 @export var npc_scan_interval: float = 2.0
 @export var npc_scan_radius: float = 50.0
 @export var snapshot_action: StringName = &"diag_snapshot"
@@ -78,6 +78,7 @@ const AssetAuditorScript = preload("res://systems/diagnostics/asset_auditor.gd")
 @export var memory_alert_cooldown: float = 60.0
 @export var input_history_size: int = 32
 @export var asset_audit_on_snapshot: bool = true
+@export var asset_audit_nodes_per_frame: int = 300
 @export var collect_audio_in_state: bool = true
 # Snapshots are captured at up to this longest edge. When the window is larger, the frame
 # is drawn into a small SubViewport and only that image is read back, so 4K/high-DPI
@@ -143,6 +144,18 @@ var _input_priority_set: bool = false
 var _player: Node3D = null
 var _nearby_npc_count: int = 0
 var _nearby_npc_error_count: int = 0
+var _snapshot_busy: bool = false
+var _audit_running: bool = false
+var _audit_last_result: Dictionary = {}
+var _maint_timer: float = 0.0
+var _house_timer: float = 0.0
+# Diagnostics' own main-thread cost, measured around the autoload's _process body.
+var _diag_iv_frames: int = 0
+var _diag_iv_sum_usec: int = 0
+var _diag_iv_max_usec: int = 0
+var _diag_frames: int = 0
+var _diag_sum_usec: int = 0
+var _diag_max_usec: int = 0
 
 
 func _ready() -> void:
@@ -242,6 +255,7 @@ func is_enabled() -> bool:
 func _process(_delta: float) -> void:
 	if _disabled or _shutting_down or writer == null:
 		return
+	var diag_start_usec := Time.get_ticks_usec()
 	if not _input_priority_set:
 		_input_priority_set = true
 		var root := get_parent()
@@ -249,8 +263,6 @@ func _process(_delta: float) -> void:
 			# Process input first so the F10 snapshot key is seen even when game scripts
 			# consume input later in the tree (Godot delivers input in reverse child order).
 			root.move_child(self, root.get_child_count() - 1)
-	if watchdog != null:
-		watchdog.beat()
 
 	# Wall-clock frame time: some engine builds clamp `delta` under heavy stalls (observed in
 	# Garden Engine: delta caps around 66.7 ms during multi-second hitches), which would make
@@ -262,7 +274,10 @@ func _process(_delta: float) -> void:
 	_last_process_usec = now_usec
 	_frame_ms = wall_delta * 1000.0
 	_frames_processed += 1
-	var now_ms := Time.get_ticks_msec()
+	var now_ms: int = int(now_usec / 1000.0)
+
+	if watchdog != null:
+		watchdog.beat(now_ms)
 
 	if not _first_frame_timing_logged:
 		_first_frame_timing_logged = true
@@ -273,7 +288,7 @@ func _process(_delta: float) -> void:
 		perf.track(_frame_ms)
 
 	_latency_poll_timer += wall_delta
-	if _latency_poll_timer >= 0.1:
+	if _latency_poll_timer >= 0.25:
 		_latency_poll_timer = 0.0
 		_drain_latency(now_ms)
 
@@ -287,8 +302,10 @@ func _process(_delta: float) -> void:
 		_perf_timer = 0.0
 		_flush_perf_sample()
 
-	# Frame hitch detection (skip the first few startup frames).
-	if _frames_processed > 5 and _frame_ms > frame_hitch_ms:
+	# Frame hitch detection (skip the first few startup frames). Frames in which the
+	# diagnostics itself is capturing a snapshot are skipped here so a capture frame cannot
+	# trigger another event snapshot; the frame time still counts in performance.jsonl.
+	if not _snapshot_busy and _frames_processed > 5 and _frame_ms > frame_hitch_ms:
 		_total_hitch_events += 1
 		var hitch_event := _make_event("PERF", "FRAME_HITCH", {
 			"frame_time_ms": snappedf(_frame_ms, 0.01),
@@ -298,8 +315,17 @@ func _process(_delta: float) -> void:
 		_emit_many(dedup.submit("FRAME_HITCH", hitch_event, now_ms, _dedup_window_ms()))
 		_maybe_event_snapshot("frame_hitch")
 
-	_drain_engine_errors(now_ms)
-	_emit_many(dedup.flush_expired(now_ms, _dedup_window_ms()))
+	# Maintenance work is throttled instead of run every frame: engine warning/error drain
+	# at 10 Hz, dedup expiry and buffered flush trigger at 4 Hz.
+	_maint_timer += wall_delta
+	if _maint_timer >= 0.1:
+		_maint_timer = 0.0
+		_drain_engine_errors(now_ms)
+	_house_timer += wall_delta
+	if _house_timer >= 0.25:
+		_house_timer = 0.0
+		_emit_many(dedup.flush_expired(now_ms, _dedup_window_ms()))
+		writer.flush(false, now_ms, flush_bytes, int(flush_interval * 1000.0))
 
 	_ring_timer += wall_delta
 	if _ring_timer >= maxf(0.01, ring_interval):
@@ -307,16 +333,28 @@ func _process(_delta: float) -> void:
 		_push_telemetry()
 
 	_auto_timer += wall_delta
-	if _auto_timer >= maxf(0.05, auto_screenshot_interval):
-		_auto_timer = 0.0
-		trigger_snapshot("auto", not use_jpg_for_auto)
+	var auto_interval: float = maxf(0.05, auto_screenshot_interval)
+	if _auto_timer >= auto_interval and not _snapshot_busy:
+		# Defer auto snapshots on very slow frames unless several intervals are overdue, so
+		# the capture does not pile onto an already stalling game.
+		if _frame_ms <= 250.0 or _auto_timer >= auto_interval * 4.0:
+			_auto_timer = 0.0
+			trigger_snapshot("auto", not use_jpg_for_auto)
 
 	_npc_timer += wall_delta
 	if _npc_timer >= maxf(0.05, npc_scan_interval):
 		_npc_timer = 0.0
 		_audit_nearby_npcs(now_ms)
 
-	writer.flush(false, now_ms, flush_bytes, int(flush_interval * 1000.0))
+	var diag_usec: int = Time.get_ticks_usec() - diag_start_usec
+	_diag_iv_frames += 1
+	_diag_iv_sum_usec += diag_usec
+	if diag_usec > _diag_iv_max_usec:
+		_diag_iv_max_usec = diag_usec
+	_diag_frames += 1
+	_diag_sum_usec += diag_usec
+	if diag_usec > _diag_max_usec:
+		_diag_max_usec = diag_usec
 
 
 ## Input handling: manual snapshot action plus the input breadcrumb ring. This node is moved
@@ -447,7 +485,7 @@ func _drain_engine_errors(now_ms: int) -> void:
 # ---------------------------------------------------------------------------
 
 func _maybe_event_snapshot(reason: String) -> void:
-	if _shutting_down:
+	if _shutting_down or _snapshot_busy:
 		return
 	var now_ms := Time.get_ticks_msec()
 	if now_ms < _event_snapshot_next_allowed_msec:
@@ -470,6 +508,7 @@ func _maybe_event_snapshot(reason: String) -> void:
 func trigger_snapshot(tag: String, lossless: bool = false, reason: String = "") -> void:
 	if _shutting_down or writer == null:
 		return
+	_snapshot_busy = true
 
 	_shot_counter += 1
 	var stamp := Time.get_time_string_from_system().replace(":", "")
@@ -478,15 +517,20 @@ func trigger_snapshot(tag: String, lossless: bool = false, reason: String = "") 
 	var image_path := session_dir.path_join("snapshots/%s.%s" % [base_name, ext])
 	var state_path := session_dir.path_join("snapshots/%s.json" % base_name)
 
+	var collect_start := Time.get_ticks_usec()
 	var state := _collect_full_state_dump(tag, image_path, reason)
+	var collect_ms: float = (Time.get_ticks_usec() - collect_start) / 1000.0
 
 	var image_error := ""
+	var capture_ms: float = 0.0
 	if _headless:
 		image_error = "headless display: no viewport image"
 	else:
 		await RenderingServer.frame_post_draw
 		if _shutting_down or not is_inside_tree():
+			_snapshot_busy = false
 			return
+		var cap_start := Time.get_ticks_usec()
 		var img: Image = null
 		var vp := get_viewport()
 		if vp != null and vp.get_texture() != null:
@@ -495,6 +539,7 @@ func trigger_snapshot(tag: String, lossless: bool = false, reason: String = "") 
 			if snapshot_max_edge > 0 and longest > snapshot_max_edge:
 				img = await _capture_downscaled(vp, snapshot_max_edge)
 				if _shutting_down or not is_inside_tree():
+					_snapshot_busy = false
 					return
 			if img == null or img.is_empty():
 				# Fallback to the direct full-resolution readback.
@@ -504,14 +549,18 @@ func trigger_snapshot(tag: String, lossless: bool = false, reason: String = "") 
 		else:
 			state["image_size"] = [img.get_width(), img.get_height()]
 			writer.post_image(image_path, img, lossless, snapshot_jpg_quality, snapshot_max_edge)
+		capture_ms = (Time.get_ticks_usec() - cap_start) / 1000.0
 
 	if image_error != "":
 		state["image_error"] = image_error
-	writer.post_text(state_path, JSON.stringify(state, "\t"))
+	# Serialization runs on the writer thread; the main thread only hands over the dict.
+	var post_start := Time.get_ticks_usec()
+	writer.post_json(state_path, state)
 
 	var ring_dump := ""
 	if tag == "event" or tag == "manual":
 		ring_dump = _write_ring_dump(tag)
+	var post_ms: float = (Time.get_ticks_usec() - post_start) / 1000.0
 
 	if tag == "manual" and asset_audit_on_snapshot:
 		run_asset_audit()
@@ -523,7 +572,11 @@ func trigger_snapshot(tag: String, lossless: bool = false, reason: String = "") 
 		"ring_dump": ring_dump,
 		"reason": reason,
 		"npc_count": state["nearby_npcs"].size(),
+		"state_collect_ms": snappedf(collect_ms, 0.01),
+		"image_capture_ms": snappedf(capture_ms, 0.01),
+		"post_ms": snappedf(post_ms, 0.01),
 	})
+	_snapshot_busy = false
 
 
 ## Downscaled capture without a full-resolution readback: the main viewport texture is
@@ -597,7 +650,8 @@ func _write_ring_dump(trigger: String) -> String:
 		"trigger": trigger,
 		"entries": ring.snapshot(),
 	}
-	writer.post_text(session_dir.path_join(rel), JSON.stringify(dump, "\t"))
+	# ring.snapshot() returns a deep copy; JSON.stringify runs on the writer thread.
+	writer.post_json(session_dir.path_join(rel), dump)
 	return rel
 
 
@@ -607,9 +661,9 @@ func _collect_full_state_dump(trigger: String, image_path: String, reason: Strin
 	if collect_npcs_in_state:
 		var now_ms := Time.get_ticks_msec()
 		var cache_limit_ms: int = maxi(1000, int(npc_scan_interval * 1500.0))
-		# Periodic (auto) snapshots reuse the last audit scan when it is fresh; event and
-		# manual snapshots always scan fresh so the state matches the frame exactly.
-		if trigger == "auto" and now_ms - _last_npc_scan_msec <= cache_limit_ms:
+		# Auto and event snapshots reuse the last audit scan when it is fresh; manual
+		# snapshots always scan fresh so the state matches the frame exactly.
+		if trigger != "manual" and now_ms - _last_npc_scan_msec <= cache_limit_ms:
 			npcs = _last_npc_infos.duplicate(true)
 		else:
 			npcs = _scan_nearby_npcs()
@@ -628,7 +682,8 @@ func _collect_full_state_dump(trigger: String, image_path: String, reason: Strin
 		"network": _network_stats.duplicate(true),
 	}
 	if collect_audio_in_state:
-		dump["audio"] = _get_audio_state(0 if trigger != "auto" else 10000)
+		# Tree-wide audio scan: fresh for manual snapshots, up to 10 s cached otherwise.
+		dump["audio"] = _get_audio_state(0 if trigger == "manual" else 10000)
 	if reason != "":
 		dump["reason"] = reason
 	return dump
@@ -699,7 +754,12 @@ func _flush_perf_sample() -> void:
 		"scene": _scene_path(),
 		"npc_count": _nearby_npc_count,
 		"ping_ms": snappedf(_last_ping_ms, 0.01),
+		"diag_frame_avg_us": snappedf(float(_diag_iv_sum_usec) / maxf(1.0, float(_diag_iv_frames)), 0.1),
+		"diag_frame_max_us": _diag_iv_max_usec,
 	})
+	_diag_iv_frames = 0
+	_diag_iv_sum_usec = 0
+	_diag_iv_max_usec = 0
 	if not sample.is_empty():
 		writer.append("performance.jsonl", JSON.stringify(sample))
 		_check_memory_alerts(ram_mb, vram_mb)
@@ -1104,7 +1164,7 @@ func record_plugins(plugins: Array, source: String = "runtime") -> Dictionary:
 func _record_plugins(info: Dictionary) -> void:
 	if writer == null:
 		return
-	writer.post_text(session_dir.path_join("mods.json"), JSON.stringify(info, "\t"))
+	writer.post_json(session_dir.path_join("mods.json"), info)
 	log_event("SYSTEM", "MOD_LIST", {
 		"source": info.get("source", ""),
 		"count": info.get("count", 0),
@@ -1113,25 +1173,89 @@ func _record_plugins(info: Dictionary) -> void:
 
 
 ## Scan the loaded tree for mesh/audio problems (null mesh, missing material, audio
-## players without streams). Writes assets.jsonl and logs ASSET AUDIT. Heavy on big worlds:
-## triggered by manual snapshots and explicit calls, never per frame.
+## players without streams). Writes assets.jsonl and logs ASSET AUDIT. The scan is chunked
+## across frames (`asset_audit_nodes_per_frame` nodes per frame) so it never stalls the
+## main thread on a big world; the result arrives asynchronously in assets.jsonl and an
+## ASSET AUDIT event. Returns the previous completed result (or {} when starting).
 func run_asset_audit() -> Dictionary:
-	if not is_inside_tree():
+	if not is_inside_tree() or writer == null:
 		return {}
-	var result: Dictionary = AssetAuditorScript.audit(get_tree())
-	if writer != null:
-		var record := {"ts": Time.get_datetime_string_from_system(), "frame": Engine.get_process_frames()}
-		for key in result.keys():
-			record[key] = result[key]
-		writer.append("assets.jsonl", JSON.stringify(record))
+	if _audit_running:
+		return _audit_last_result
+	_audit_running = true
+	_run_asset_audit_chunked()
+	return _audit_last_result
+
+
+func _run_asset_audit_chunked() -> void:
+	var start_usec := Time.get_ticks_usec()
+	var result := {
+		"meshes_scanned": 0,
+		"mesh_issues": [],
+		"issue_count": 0,
+		"audio_players": 0,
+		"audio_playing": 0,
+		"audio_missing_stream": 0,
+		"nodes_scanned": 0,
+	}
+	var budget: int = maxi(1, asset_audit_nodes_per_frame)
+	var stack: Array = []
+	var root_node: Node = get_tree().root if is_inside_tree() else null
+	if root_node != null:
+		for child in root_node.get_children():
+			stack.append(child)
+	var processed: int = 0
+	while not stack.is_empty():
+		var node: Node = stack.pop_back()
+		if node == _snapshot_viewport:
+			continue
+		result["nodes_scanned"] = int(result["nodes_scanned"]) + 1
+		if node is MeshInstance3D:
+			var mi := node as MeshInstance3D
+			result["meshes_scanned"] = int(result["meshes_scanned"]) + 1
+			var issue := ""
+			if mi.mesh == null:
+				issue = "NULL_MESH"
+			elif mi.get_active_material(0) == null:
+				issue = "MISSING_MATERIAL"
+			if issue != "":
+				result["issue_count"] = int(result["issue_count"]) + 1
+				var issues: Array = result["mesh_issues"]
+				if issues.size() < AssetAuditorScript.MAX_ISSUES:
+					issues.append({"path": str(mi.get_path()), "issue": issue})
+		elif node is AudioStreamPlayer or node is AudioStreamPlayer2D or node is AudioStreamPlayer3D:
+			result["audio_players"] = int(result["audio_players"]) + 1
+			if node.has_method("is_playing") and node.call("is_playing"):
+				result["audio_playing"] = int(result["audio_playing"]) + 1
+			if node.get("stream") == null:
+				result["audio_missing_stream"] = int(result["audio_missing_stream"]) + 1
+		for child in node.get_children():
+			stack.append(child)
+		processed += 1
+		if processed >= budget:
+			processed = 0
+			await get_tree().process_frame
+			if not is_inside_tree() or _shutting_down:
+				_audit_running = false
+				return
+	result["scan_ms"] = snappedf((Time.get_ticks_usec() - start_usec) / 1000.0, 0.01)
+	_audit_last_result = result
+	_audit_running = false
+	if writer == null:
+		return
+	var record := {"ts": Time.get_datetime_string_from_system(), "frame": Engine.get_process_frames()}
+	for key in result.keys():
+		record[key] = result[key]
+	writer.append_json("assets.jsonl", record)
 	var level := "WARN" if int(result.get("issue_count", 0)) > 0 else "INFO"
 	log_event("ASSET", "AUDIT", {
 		"meshes_scanned": result.get("meshes_scanned", 0),
+		"nodes_scanned": result.get("nodes_scanned", 0),
 		"issue_count": result.get("issue_count", 0),
 		"audio_players": result.get("audio_players", 0),
 		"audio_missing_stream": result.get("audio_missing_stream", 0),
+		"scan_ms": result.get("scan_ms", 0.0),
 	}, level)
-	return result
 
 
 ## Snapshot of the last known state, rewritten atomically every lastbreath_interval so a
@@ -1160,7 +1284,7 @@ func _publish_last_known_state(clean_exit: bool, extra: Dictionary = {}) -> void
 	}
 	for key in extra.keys():
 		state[key] = extra[key]
-	writer.post_atomic_text(session_dir.path_join("last_known_state.json"), JSON.stringify(state, "\t"))
+	writer.post_json_atomic(session_dir.path_join("last_known_state.json"), state)
 
 
 # ---------------------------------------------------------------------------
@@ -1226,8 +1350,16 @@ func _setup_default_keybind() -> void:
 	if InputMap.has_action(snapshot_action):
 		return
 	InputMap.add_action(snapshot_action)
+	# F10 by default. GARDEN_DIAG_SNAPSHOT_KEY=<key name> overrides it for QA automation,
+	# where synthetic F-key injection can be unreliable on some desktop setups.
+	var code: int = KEY_F10
+	var key_name: String = OS.get_environment("GARDEN_DIAG_SNAPSHOT_KEY").strip_edges()
+	if key_name != "":
+		var found: int = OS.find_keycode_from_string(key_name)
+		if found != 0:
+			code = found
 	var ev := InputEventKey.new()
-	ev.keycode = KEY_F10
+	ev.keycode = code
 	InputMap.action_add_event(snapshot_action, ev)
 
 
@@ -1266,9 +1398,14 @@ func shutdown() -> void:
 					"last_ms": snappedf(_last_ping_ms, 0.01),
 					"last_target": _last_ping_target,
 				}
+			extra["diag_overhead"] = {
+				"frames": _diag_frames,
+				"avg_us": snappedf(float(_diag_sum_usec) / maxf(1.0, float(_diag_frames)), 0.1),
+				"max_us": _diag_max_usec,
+			}
 			var summary: Dictionary = perf.summary(duration_s, extra)
 			summary["timestamp"] = Time.get_datetime_string_from_system()
-			writer.post_text(session_dir.path_join("performance_summary.json"), JSON.stringify(summary, "	"))
+			writer.post_json(session_dir.path_join("performance_summary.json"), summary)
 			log_event("PERF", "SESSION_SUMMARY", summary)
 
 		log_event("SYSTEM", "SESSION_END", {

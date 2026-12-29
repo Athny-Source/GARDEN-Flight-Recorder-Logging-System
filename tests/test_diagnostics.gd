@@ -500,6 +500,11 @@ func _test_lastbreath_and_alerts() -> void:
 		var s: Dictionary = samples[samples.size() - 1]
 		ok = s.has("fps_1pct_low") and s.has("frame_time_p99_ms") and s.has("memory_static_mb") and s.has("peak_ram_mb")
 	_check("performance samples carry 1% low, p99, memory and peaks", ok, str(samples[samples.size() - 1].keys()) if not samples.is_empty() else "no sample")
+	if not samples.is_empty():
+		var last_sample: Dictionary = samples[samples.size() - 1]
+		_check("performance samples carry diagnostics self-overhead (diag_frame_avg_us, diag_frame_max_us)",
+			last_sample.has("diag_frame_avg_us") and last_sample.has("diag_frame_max_us") and float(last_sample.get("diag_frame_avg_us", -1)) >= 0.0,
+			str(last_sample.keys()))
 
 
 func _test_event_snapshot_backoff() -> void:
@@ -581,12 +586,25 @@ func _test_input_and_audio_on_snapshot() -> void:
 			if str(issue.get("path", "")).contains("NullMeshProbe") and str(issue.get("issue", "")) == "NULL_MESH":
 				bad_found = true
 	_check("asset audit flags the null-mesh probe node", bad_found)
+	if not assets.is_empty():
+		var last_asset: Dictionary = assets[assets.size() - 1]
+		_check("asset audit record carries nodes_scanned and scan_ms",
+			int(last_asset.get("nodes_scanned", 0)) > 0 and last_asset.has("scan_ms"), str(last_asset.keys()))
 	var events := _parse_jsonl(_read_text(_session("events.jsonl")))
 	var audit_event := false
+	var audit_detail_ok := true
+	var snapshot_timing_ok := false
 	for e in events:
 		if e.get("cat", "") == "ASSET" and e.get("code", "") == "AUDIT" and e.get("level", "") == "WARN":
 			audit_event = true
+			var d: Dictionary = e.get("data", {})
+			audit_detail_ok = d.has("nodes_scanned") and d.has("scan_ms") and int(d.get("meshes_scanned", 0)) > 0
+		if e.get("cat", "") == "SNAPSHOT" and e.get("code", "") == "MANUAL":
+			var sd: Dictionary = e.get("data", {})
+			snapshot_timing_ok = sd.has("state_collect_ms") and sd.has("image_capture_ms") and sd.has("post_ms")
 	_check("ASSET AUDIT WARN event logged", audit_event)
+	_check("ASSET AUDIT event carries scan details", audit_detail_ok)
+	_check("SNAPSHOT event carries state/capture/post timings", snapshot_timing_ok)
 	var last_state := _parse_json(_read_text(_session("last_known_state.json")))
 	_check("last-breath marker records the last input", str(last_state.get("last_input", {}).get("input", "")) == "Mouse:1",
 		str(last_state.get("last_input", {})))

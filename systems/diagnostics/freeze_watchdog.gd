@@ -33,10 +33,13 @@ func start() -> void:
 	_thread.start(_loop)
 
 
-## Call every main-thread frame.
-func beat() -> void:
+## Call every main-thread frame. Pass the frame's already-read ms timestamp to avoid a
+## second clock read.
+func beat(now_ms: int = -1) -> void:
+	if now_ms < 0:
+		now_ms = Time.get_ticks_msec()
 	_mutex.lock()
-	_heartbeat_msec = Time.get_ticks_msec()
+	_heartbeat_msec = now_ms
 	_mutex.unlock()
 
 
